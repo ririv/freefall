@@ -94,3 +94,33 @@ Open this directory in Android Studio (JDK 17, Android SDK 35); or use Gradle
   compatibility, audio, network deployment and end-to-end real model tasks
   require device and server tests.
 
+
+
+## Direct API mode (Android v0.3)
+
+No Python process or Brain server is needed in this mode. Select **Direct
+OpenAI-compatible API**, enter the HTTPS Base URL (usually ending in `/v1`),
+API key, and an image-capable chat model ID, and select allowed applications.
+The key is held in memory for the session, not embedded in the APK or stored.
+The planner posts image and accessibility context to `/chat/completions`,
+parses one validated command, observes the result, and repeats (24-step cap).
+The API must accept image_url data URLs and return JSON text in
+choices[0].message.content. The model and local keyword checks can request
+confirmation for consequential operations; this is not a complete security
+classifier. Dry-run and Stop remain available. Native Gemini/Anthropic
+protocols are not implemented in direct mode; use a compatible gateway
+or the existing remote Brain.
+
+For direct voice, enable hold-to-talk and specify the transcription model
+(e.g. whisper-1 on a supporting endpoint). Audio is encoded as a 24 kHz mono
+WAV and uploaded to `/audio/transcriptions` on the same API base. Android
+TTS reads the final answer using the installed speech engine (which may use
+its own network service). Direct Live/Realtime and standalone direct MCP
+are not yet implemented; the existing remote modes remain available.
+
+Adaptive screen sensing uses accessibility window/content/scroll events,
+400 ms capture attempts during motion, 900 ms while idle, image luminance
+and AX change detection, and a 1.2 s heartbeat to avoid repeated network
+frames. The platform may rate-limit captures; interval errors are retried.
+This is still accessibility screenshot capture, not MediaProjection video.
+Actual device frame rate and direct API end-to-end behavior need device tests.

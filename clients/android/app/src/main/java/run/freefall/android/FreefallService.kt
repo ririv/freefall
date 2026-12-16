@@ -15,6 +15,7 @@ import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
+import android.speech.tts.TextToSpeech
 import android.view.Gravity
 import android.view.MotionEvent
 import okio.ByteString
@@ -40,6 +41,21 @@ class FreefallService : AccessibilityService() {
     private val http = OkHttpClient.Builder().followRedirects(false).followSslRedirects(false).pingInterval(15, TimeUnit.SECONDS).build()
     @Volatile private var socket: WebSocket? = null
     private var session: String? = null
+    private var direct: DirectBrain? = null
+    private var directBusy = false
+    private var directTask = ""
+    private var directTurns = 0
+    private var directAfter = 0
+    private val directHistory = ArrayList<String>()
+    private var directId: String? = null
+    private var directLine = ""
+    private var tts: TextToSpeech? = null
+    private var ttsReady = false
+    private var lastPublished = 0.0
+    private var lastTable = ""
+    private var lastGrid: ByteArray? = null
+    private var lastUiEvent = 0L
+    private var fastUntil = 0L
     private var target = ""
     private var task = ""
     private var drive = false
@@ -76,22 +92,42 @@ class FreefallService : AccessibilityService() {
     private fun json(vararg pairs: Pair<String, Any?>) = JSONObject().apply { pairs.forEach { (k,v) -> put(k, v ?: JSONObject.NULL) } }
     private fun array(vararg values: Any) = JSONArray().apply { values.forEach { put(it) } }
     override fun onServiceConnected() { instance = this }
-    override fun onAccessibilityEvent(event: AccessibilityEvent?) {}
+    override fun onAccessibilityEvent(event: AccessibilityEvent?) {
+        if (active && event?.packageName?.toString() in allowedApps &&
+            event?.eventType in setOf(AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED,
+                AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED, AccessibilityEvent.TYPE_VIEW_SCROLLED,
+                AccessibilityEvent.TYPE_VIEW_TEXT_CHANGED)) lastUiEvent = SystemClock.elapsedRealtime()
+    }
     override fun onInterrupt() { stopSession() }
     override fun onDestroy() { stopSession(); instance = null; http.dispatcher.executorService.shutdown(); playback.shutdownNow(); super.onDestroy() }
 
-    fun startSession(pkgs: List<String>, request: String, allowDrive: Boolean, url: String, token: String, voice: Boolean, live: Boolean) {
+    fun startSession(pkgs: List<String>, request: String, allowDrive: Boolean, url: String, token: String, voice: Boolean, live: Boolean, config: DirectConfig? = null) {
         stopSession()
         epoch++
         val generation = epoch
-        if (Endpoint.validate(url, token) != null || pkgs.isEmpty()) return
+        if ((if (config == null) Endpoint.validate(url, token) else config.validation()) != null || pkgs.isEmpty()) return
         allowedApps = pkgs.toSet()
         target = pkgs.first(); task = request; drive = allowDrive; started = SystemClock.elapsedRealtime()
         lastAllowed = started; lastCapturePackage = ""
         voiceEnabled = voice; liveRequested = live; liveReady = false; audioSequence.set(0)
         active = true; entered = false; seq = 0; sentTask = false; captureBusy = false
         frames.clear(); seen.clear()
+        lastPublished = 0.0; lastTable = ""; lastGrid = null; lastUiEvent = started; fastUntil = started + 2000
+        directTask = request; directTurns = 0; directAfter = 0; directHistory.clear()
+        directBusy = false; directId = null; ttsReady = false
         try { showOverlay() } catch (_: Exception) { stopSession(); return }
+        if (config != null) {
+            direct = DirectBrain(config,http.newBuilder().readTimeout(22,TimeUnit.SECONDS).callTimeout(30,TimeUnit.SECONDS).build())
+            session = "direct"
+            if (config.speak) {
+                tts = TextToSpeech(this) { result ->
+                    main.post { if (active && generation == epoch) ttsReady = result == TextToSpeech.SUCCESS }
+                }
+            }
+            update("Direct model · open allowed app")
+            main.postDelayed({ if (active && generation == epoch) tick(generation) }, 500)
+            return
+        }
         update("Connecting to Brain")
         val builder = Request.Builder().url(url)
         if (token.isNotEmpty()) builder.header("Authorization", "Bearer $token")
@@ -171,6 +207,8 @@ class FreefallService : AccessibilityService() {
     fun stopSession(notify: Boolean = true) {
         if (active && notify) send("computer.input.nack", json("scope" to "escape", "cmd_ids" to array(), "released" to array()))
         active = false; epoch++; pending = false; captureBusy = false
+        direct?.close(); direct = null; directBusy = false; directId = null; directTask = ""; directHistory.clear()
+        tts?.stop(); tts?.shutdown(); tts = null; ttsReady = false
         endVoice(); recorder = null
         stopService(Intent(this, MicService::class.java))
         player?.let { try { it.pause(); it.flush(); it.release() } catch (_: Exception) {} }
@@ -199,7 +237,10 @@ class FreefallService : AccessibilityService() {
 
     private fun tick(gen: Int) {
         if (!active || gen != epoch) return
-        main.postDelayed({ tick(gen) }, 600)
+        val clock = SystemClock.elapsedRealtime()
+        val fast = clock < fastUntil || clock-lastUiEvent < 1500 || recording || liveReady ||
+            (direct != null && directTask.isNotBlank())
+        main.postDelayed({ tick(gen) }, if (fast) 400 else 900)
         if (SystemClock.elapsedRealtime() - started > 10 * 60_000) { fail("Session expired"); return }
         val root = foreground()
         if (root == null) {
@@ -221,7 +262,8 @@ class FreefallService : AccessibilityService() {
             override fun onFailure(errorCode: Int) {
                 if (gen != epoch) return
                 captureBusy = false
-                // Secure surfaces and permission failures must not be bypassed.
+                // Android rate limits accessibility screenshots. Retry only that specific transient error.
+                if (errorCode == ERROR_TAKE_SCREENSHOT_INTERVAL_TIME_SHORT) return
                 fail("Screen capture unavailable ($errorCode)")
             }
             override fun onSuccess(result: ScreenshotResult) {
@@ -246,21 +288,41 @@ class FreefallService : AccessibilityService() {
                         ((77*((rgb shr 16) and 255)+150*((rgb shr 8) and 255)+29*(rgb and 255)) shr 8).toByte()
                     }
                     if (sample !== scaled && sample !== raw) sample.recycle()
-                    val payload = ByteArrayOutputStream().use { scaled.compress(Bitmap.CompressFormat.JPEG, 80, it); it.toByteArray() }
                     val realW = raw.width; val realH = raw.height
-                    if (scaled !== raw) scaled.recycle()
-                    raw.recycle()
-                    val n = ++seq
                     val captured = capturedAt
                     val table = JSONArray()
                     val refs = collect(current, w, h, realW, realH, table)
+                    val signature = table.toString()
+                    val changed = lastCapturePackage != capturedPackage || signature != lastTable ||
+                        FrameGate.changed(lastGrid, grid)
+                    if (changed) fastUntil = SystemClock.elapsedRealtime()+1500
+                    // Keep fresh observations for action revalidation. Avoid redundant network
+                    // frames on static screens, but publish a heartbeat and on post-action refresh.
+                    val publish = changed || captured-lastPublished >= 1.2 || !sentTask ||
+                        (direct != null && directTask.isNotBlank() && !directBusy)
+                    val payload = try {
+                        if (!publish) return
+                        ByteArrayOutputStream().use { scaled.compress(Bitmap.CompressFormat.JPEG, 80, it); it.toByteArray() }
+                    } finally {
+                        if (scaled !== raw) scaled.recycle()
+                        raw.recycle()
+                    }
+                    val n = ++seq
                     if (lastCapturePackage != capturedPackage) {
                         frames.clear()
                         lastCapturePackage = capturedPackage
                     }
                     val snapshot = Snapshot(n, w, h, realW, realH, captured, capturedPackage, grid, refs)
                     frames[n] = snapshot
-                    while (frames.size > 12) frames.remove(frames.keys.first())
+                    while (frames.size > 80) frames.remove(frames.keys.first())
+                    lastPublished = captured; lastTable = signature; lastGrid = grid
+                    if (direct != null) {
+                        if (!sentTask && directTask.isBlank()) update("Ready · hold Talk")
+                        sentTask = true
+                        if (directTask.isNotBlank() && !directBusy && !recording && n > directAfter)
+                            directPlan(snapshot,payload,table)
+                        return
+                    }
                     if ((socket?.queueSize() ?: Long.MAX_VALUE) > 2_000_000L ||
                         socket?.send(Wire.media(1, now(), n, payload).toByteString()) != true) {
                         fail("Connection backpressure"); return
@@ -367,7 +429,60 @@ class FreefallService : AccessibilityService() {
         container.addView(Button(this).apply { text = "Deny"; setOnClickListener { answer(false) } })
         main.postDelayed({ answer(false) }, timeout * 1000)
     }
+    private fun directPlan(frame: Snapshot, jpeg: ByteArray, table: JSONArray) {
+        val brain = direct ?: return
+        if (++directTurns > 24) { finishDirect("Step limit reached"); return }
+        directBusy = true
+        val gen = epoch
+        update("Planning · step $directTurns")
+        brain.plan(directTask,allowedApps,frame.pkg,frame.width,frame.height,jpeg,table,directHistory.takeLast(8)) { result ->
+            main.post {
+                if (!active || gen != epoch) return@post
+                val current = foreground()
+                if (current == null || secure(current)) { finishDirect("Screen outside approved scope"); return@post }
+                val step = result.getOrElse { finishDirect(it.message ?: "Model error"); return@post }
+                val action = Lines.parse(step.line) ?: run { finishDirect("Invalid model command"); return@post }
+                if (action.verb == "done") { finishDirect(action.text.orEmpty()); return@post }
+                val id = "direct-${frame.seq}-$directTurns"
+                directId = id; directLine = step.line
+                val cmd = json("cmd_id" to id,"mode" to if (drive) "drive" else "dry-run",
+                    "line" to step.line,"frame_seq" to frame.seq)
+                action.element?.let { cmd.put("element",json("table" to "t${frame.seq}","n" to it)) }
+                val hit = if (action.element != null) frame.refs[action.element] else
+                    if (action.args.size >= 2) frame.refs.values.filter {
+                        it.bounds.contains(action.args[0]*frame.realW/frame.width,action.args[1]*frame.realH/frame.height)
+                    }.minByOrNull { it.bounds.width().toLong()*it.bounds.height() } else null
+                val sensitive = RiskWords.matches(action.text.orEmpty()+" "+hit?.title.orEmpty()) ||
+                    (action.verb in setOf("click","double") && hit == null &&
+                        RiskWords.matches(frame.refs.values.joinToString(" ") { it.title }))
+                if (drive && (step.risky || sensitive)) {
+                    approve("Confirm consequential action: "+step.line) { yes ->
+                        if (yes) handle(cmd) else finishDirect("Action declined")
+                    }
+                } else handle(cmd)
+            }
+        }
+    }
+    private fun finishDirect(message: String) {
+        directTask = ""; directBusy = false; directId = null
+        update(message)
+        if (ttsReady) tts?.speak(message.take(1000),TextToSpeech.QUEUE_FLUSH,null,"result-$epoch")
+        if (!voiceEnabled) {
+            val gen = epoch
+            main.postDelayed({ if (gen == epoch) stopSession(false) },if (ttsReady) 10000 else 3000)
+        }
+    }
     private fun ack(id: String, ok: Boolean, error: String? = null, openedApp: String? = null) {
+        fastUntil = SystemClock.elapsedRealtime()+2000
+        if (direct != null && id == directId) {
+            directId = null; directBusy = false; directAfter = seq
+            directHistory.add(directLine.take(500)+" -> "+(if (ok) "OK" else (error ?: "failed")))
+            // Let UI transition settle; next model request observes a newer frame.
+            directBusy = true
+            val gen = epoch
+            main.postDelayed({ if (gen == epoch && active) directBusy = false },450)
+            return
+        }
         val r = json("cmd_id" to id, "ok" to ok, "at" to now())
         if (error != null) r.put("error", error)
         if (openedApp != null) r.put("observed", json("opened_app" to openedApp))
@@ -517,7 +632,7 @@ class FreefallService : AccessibilityService() {
     }
     private fun beginVoice() {
         if (!active || !voiceEnabled || !MicService.ready || !sentTask || recording ||
-            audioWorker?.isAlive == true || pending || (liveRequested && !liveReady) || foreground() == null) return
+            audioWorker?.isAlive == true || pending || directBusy || directTask.isNotBlank() && direct != null || (liveRequested && !liveReady) || foreground() == null) return
         val gen = epoch
         val minBuffer = AudioRecord.getMinBufferSize(24000, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT)
         if (minBuffer <= 0) { update("24kHz microphone unavailable"); return }
@@ -525,14 +640,21 @@ class FreefallService : AccessibilityService() {
             AudioFormat.ENCODING_PCM_16BIT,maxOf(minBuffer,4800)) } catch (_: Exception) { update("Microphone unavailable"); return }
         if (rec.state != AudioRecord.STATE_INITIALIZED) { rec.release(); update("Microphone unavailable"); return }
         try { rec.startRecording() } catch (_: Exception) { rec.release(); update("Microphone unavailable"); return }
-        recorder = rec; recording = true; update("Listening")
+        tts?.stop(); recorder = rec; recording = true; update("Listening")
         audioWorker = Thread {
+            val localBrain = direct
+            val pcm = ByteArrayOutputStream()
             val buf = ByteArray(2400); val until = SystemClock.elapsedRealtime()+30_000
             try {
                 while (active && gen == epoch && recording && SystemClock.elapsedRealtime() < until) {
                     val n = rec.read(buf,0,buf.size)
                     if (n <= 0) break
                     if (!active || gen != epoch || !recording) break
+                    if (localBrain != null) {
+                        if (pcm.size()+n > 1_440_000) break
+                        pcm.write(buf,0,n-n%2)
+                        continue
+                    }
                     val ws = socket ?: break
                     if (ws.queueSize() > 1_000_000 || !ws.send(Wire.media(2,now(),audioSequence.incrementAndGet(),
                             buf.copyOf(n-n%2)).toByteString())) break
@@ -543,6 +665,19 @@ class FreefallService : AccessibilityService() {
                 main.post {
                     if (gen == epoch && active) {
                         recording = false; recorder = null
+                        if (localBrain != null) {
+                            if (foreground()?.let { !secure(it) } != true || pcm.size() < 4800) { update("No speech captured"); return@post }
+                            directBusy = true; update("Transcribing")
+                            localBrain.transcribe(pcm.toByteArray()) { result -> main.post transcript@{
+                                if (!active || gen != epoch) return@transcript
+                                directBusy = false
+                                val text = result.getOrElse { update(it.message ?: "Transcription failed"); return@transcript }
+                                if (text.isBlank()) { update("No speech recognized"); return@transcript }
+                                directTask = text; directTurns = 0; directHistory.clear(); directAfter = seq
+                                update("Planning spoken task")
+                            } }
+                            return@post
+                        }
                         if (!liveRequested) send("input.audio.end", json())
                         else if (liveReady) {
                             // VAD providers need trailing silence to close the utterance.
@@ -587,3 +722,4 @@ class FreefallService : AccessibilityService() {
                 putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE,text)
             })
 }
+

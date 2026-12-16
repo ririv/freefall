@@ -26,7 +26,15 @@ class MainActivity : Activity() {
             panel.addView(this)
         }
         label("Freefall · Android")
-        label("Connect to your own Brain over authenticated WSS, or use USB adb reverse for development.")
+        label("Choose direct model API (no server) or your existing Freefall Brain.")
+        val direct = CheckBox(this).apply { text = "Direct OpenAI-compatible API"; isChecked = true }
+        panel.addView(direct)
+        val apiBase = field("Model Base URL (https://.../v1)").apply { setSingleLine(); setText(getPreferences(0).getString("apiBase","")) }
+        val apiKey = field("Model API key",true).apply { setSingleLine() }
+        val model = field("Vision model ID").apply { setSingleLine(); setText(getPreferences(0).getString("model","")) }
+        val stt = field("Transcription model ID").apply { setSingleLine(); setText(getPreferences(0).getString("stt","whisper-1")) }
+        val speak = CheckBox(this).apply { text = "Speak replies using Android TTS"; isChecked = true }
+        panel.addView(speak)
         val endpoint = field("wss://brain.example.com/v1/session").apply { setSingleLine(); setText(getPreferences(0).getString("endpoint", "")) }
         val token = field("Brain session token (required for remote)", true).apply { setSingleLine() }
         val targets = field("Allowed apps: com.android.chrome, ...").apply {
@@ -39,6 +47,14 @@ class MainActivity : Activity() {
         panel.addView(voice)
         val live = CheckBox(this).apply { text = "Live multimodal mode (requires voice and configured Live model)" }
         panel.addView(live)
+        fun updateMode() {
+            val enabled = direct.isChecked
+            listOf(apiBase,apiKey,model,stt,speak).forEach { it.visibility = if (enabled) android.view.View.VISIBLE else android.view.View.GONE }
+            listOf(endpoint,token,live).forEach { it.visibility = if (enabled) android.view.View.GONE else android.view.View.VISIBLE }
+            if (enabled) live.isChecked = false
+        }
+        direct.setOnCheckedChangeListener { _, _ -> updateMode() }
+        updateMode()
         live.setOnCheckedChangeListener { _, checked -> if (checked) voice.isChecked = true }
         voice.setOnCheckedChangeListener { _, checked -> if (!checked) live.isChecked = false }
         fun button(name: String, action: () -> Unit) {
@@ -51,7 +67,10 @@ class MainActivity : Activity() {
             val request = task.text.toString().trim()
             val url = endpoint.text.toString().trim()
             val secret = token.text.toString().trim()
-            val error = Endpoint.validate(url, secret)
+            val config = if (direct.isChecked) DirectConfig(apiBase.text.toString().trim(),
+                apiKey.text.toString().trim(),model.text.toString().trim(),stt.text.toString().trim(),speak.isChecked) else null
+            val error = if (config != null) config.validation() ?: if (voice.isChecked && config.sttModel.isBlank()) "Enter a transcription model" else null
+                else Endpoint.validate(url, secret)
             if (error != null) { Toast.makeText(this,error,Toast.LENGTH_LONG).show(); return@button }
             if (service == null || pkgs.isEmpty() || pkgs.size > 20 || pkgs.any {
                     !it.matches(Regex("[A-Za-z][A-Za-z0-9_]*(\\.[A-Za-z0-9_]+)+")) || it == packageName ||
@@ -65,9 +84,9 @@ class MainActivity : Activity() {
                 Toast.makeText(this,"Grant microphone permission, then Start again.",Toast.LENGTH_LONG).show()
                 return@button
             }
-            val host = java.net.URI(url).host
+            val host = java.net.URI(config?.base ?: url).host
             AlertDialog.Builder(this).setTitle("Start Freefall session?")
-                .setMessage("Screen and selected app elements will be sent to $host and may reach its configured model provider. Apps: ${pkgs.joinToString()}. " +
+                .setMessage("Screen and selected app elements will be sent to $host (and its configured model provider in remote Brain mode). Apps: ${pkgs.joinToString()}. " +
                     (if (voice.isChecked) "Audio is sent while holding Talk. " else "") +
                     (if (drive.isChecked) "Ordinary actions run automatically; the Brain can ask for risky actions. " else "Dry run: no device input. ") +
                     "Stop is always visible. Avoid sensitive screens.")
@@ -75,8 +94,10 @@ class MainActivity : Activity() {
                 .setPositiveButton("Start") { _, _ ->
                     getPreferences(0).edit().putString("endpoint",url).putString("apps",pkgs.joinToString(", ")).apply()
                     // Token is never persisted. Keep it only in the WebSocket request.
-                    token.text.clear()
-                    service.startSession(pkgs, request, drive.isChecked, url, secret, voice.isChecked, live.isChecked)
+                    token.text.clear(); apiKey.text.clear()
+                    if (config != null) getPreferences(0).edit().putString("apiBase",config.base)
+                        .putString("model",config.model).putString("stt",config.sttModel).apply()
+                    service.startSession(pkgs, request, drive.isChecked, url, secret, voice.isChecked, live.isChecked, config)
                     if (voice.isChecked) {
                         try { startForegroundService(Intent(this, MicService::class.java)) }
                         catch (_: Exception) { service.stopSession(); Toast.makeText(this,"Cannot start microphone service",Toast.LENGTH_LONG).show(); return@setPositiveButton }
@@ -103,3 +124,4 @@ class MainActivity : Activity() {
         setContentView(ScrollView(this).apply { addView(panel, ViewGroup.LayoutParams(-1, -2)) })
     }
 }
+
