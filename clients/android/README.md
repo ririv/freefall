@@ -83,8 +83,8 @@ Open this directory in Android Studio (JDK 17, Android SDK 35); or use Gradle
   this is not app-only/private capture. Screen/audio may reach model provider.
   Leaving authorized apps pauses capture and stops after a short grace
   period; secure windows, loss of permissions/connection and Stop fail closed.
-- Current implementation uses accessibility screenshot API (approximately
-  1.7 capture attempts/sec), not MediaProjection video. Coordinate actions
+- Default capture uses the accessibility screenshot API. Optional MediaProjection
+  uses system screen-sharing consent for faster snapshots. Coordinate actions
   revalidate accessible targets, with a recent image-region comparison for
   custom controls that expose no AX element. Split-screen, overlays,
   orientation changes mid-command and production
@@ -124,5 +124,14 @@ Adaptive screen sensing uses accessibility window/content/scroll events,
 400 ms capture attempts during motion, 900 ms while idle, image luminance
 and AX change detection, and a 1.2 s heartbeat to avoid repeated network
 frames. The platform may rate-limit captures; interval errors are retried.
-This is still accessibility screenshot capture, not MediaProjection video.
-Actual device frame rate and direct API end-to-end behavior need device tests.
+Select **High-rate screen capture** to opt into Android MediaProjection. The
+system asks for display sharing permission and a foreground notification
+offers Stop. During active motion the capture scheduler attempts a
+frame every 160 ms (up to 6.25 attempts/sec); idle uses 900 ms. This is
+change-gated JPEG snapshots, not encoded video. A worker discards
+unrequested frames and only copies requested ones; the accessibility
+screenshot API validates each window transition and periodically checks
+for protected surfaces. Projection stops on display resize, revocation
+or a protected screen; no automatic permission bypass or background restart.
+Actual device frame rate, supported devices and direct API end-to-end behavior
+need device tests.

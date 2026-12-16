@@ -12,6 +12,15 @@ import android.widget.*
 import android.view.ViewGroup
 
 class MainActivity : Activity() {
+    private var projectionResult: ((Intent?) -> Unit)? = null
+    @Deprecated("Activity result for platform capture consent")
+    override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
+        super.onActivityResult(requestCode,resultCode,data)
+        if (requestCode == 21) {
+            val callback = projectionResult; projectionResult = null
+            callback?.invoke(if (resultCode == RESULT_OK) data else null)
+        }
+    }
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         val panel = LinearLayout(this).apply {
@@ -43,6 +52,8 @@ class MainActivity : Activity() {
         val task = field("What should Freefall do? (optional with voice)").apply { minLines = 2 }
         val drive = CheckBox(this).apply { text = "Automatically execute ordinary actions"; isChecked = true }
         panel.addView(drive)
+        val projection = CheckBox(this).apply { text = "High-rate screen capture (Android screen-sharing consent)"; isChecked = false }
+        panel.addView(projection)
         val voice = CheckBox(this).apply { text = "Enable hold-to-talk microphone" }
         panel.addView(voice)
         val live = CheckBox(this).apply { text = "Live multimodal mode (requires voice and configured Live model)" }
@@ -89,7 +100,7 @@ class MainActivity : Activity() {
                 .setMessage("Screen and selected app elements will be sent to $host (and its configured model provider in remote Brain mode). Apps: ${pkgs.joinToString()}. " +
                     (if (voice.isChecked) "Audio is sent while holding Talk. " else "") +
                     (if (drive.isChecked) "Ordinary actions run automatically; the Brain can ask for risky actions. " else "Dry run: no device input. ") +
-                    "Stop is always visible. Avoid sensitive screens.")
+                    "Full-display capture may include notifications and system overlays. Stop is always visible. Avoid sensitive screens.")
                 .setNegativeButton("Cancel", null)
                 .setPositiveButton("Start") { _, _ ->
                     getPreferences(0).edit().putString("endpoint",url).putString("apps",pkgs.joinToString(", ")).apply()
@@ -97,20 +108,32 @@ class MainActivity : Activity() {
                     token.text.clear(); apiKey.text.clear()
                     if (config != null) getPreferences(0).edit().putString("apiBase",config.base)
                         .putString("model",config.model).putString("stt",config.sttModel).apply()
-                    service.startSession(pkgs, request, drive.isChecked, url, secret, voice.isChecked, live.isChecked, config)
-                    if (voice.isChecked) {
+                    val useProjection = projection.isChecked
+                    val useVoice = voice.isChecked
+                    val useLive = live.isChecked
+                    val auto = drive.isChecked
+                    fun launchSession(consent: Intent?) {
+                    if (useProjection && consent == null) {
+                        Toast.makeText(this,"Screen sharing not authorized",Toast.LENGTH_LONG).show(); return
+                    }
+                    service.startSession(pkgs, request, auto, url, secret, useVoice, useLive, config, useProjection)
+                    if (consent != null) {
+                        try { startForegroundService(Intent(this,ProjectionService::class.java).putExtra("consent",consent)) }
+                        catch (_: Exception) { service.stopSession(); Toast.makeText(this,"Cannot start screen capture",Toast.LENGTH_LONG).show(); return }
+                    }
+                    if (useVoice) {
                         try { startForegroundService(Intent(this, MicService::class.java)) }
-                        catch (_: Exception) { service.stopSession(); Toast.makeText(this,"Cannot start microphone service",Toast.LENGTH_LONG).show(); return@setPositiveButton }
+                        catch (_: Exception) { service.stopSession(); Toast.makeText(this,"Cannot start microphone service",Toast.LENGTH_LONG).show(); return }
                     }
                     // Keep the Activity visible until Android grants while-in-use microphone service access.
                     val deadline = android.os.SystemClock.elapsedRealtime() + 4000
                     fun launchWhenReady() {
-                        if (voice.isChecked && !MicService.ready) {
+                        if ((useVoice && !MicService.ready) || (useProjection && !ProjectionService.ready)) {
                             if (android.os.SystemClock.elapsedRealtime() < deadline) {
                                 android.os.Handler(mainLooper).postDelayed({ launchWhenReady() },100)
                             } else {
                                 service.stopSession()
-                                Toast.makeText(this,"Microphone service did not start",Toast.LENGTH_LONG).show()
+                                Toast.makeText(this,"Capture service did not start",Toast.LENGTH_LONG).show()
                             }
                             return
                         }
@@ -118,6 +141,16 @@ class MainActivity : Activity() {
                         if (launch != null) startActivity(launch) else moveTaskToBack(true)
                     }
                     launchWhenReady()
+                    }
+                    if (useProjection) {
+                        service.stopSession()
+                        projectionResult = { launchSession(it) }
+                        val manager = getSystemService(android.media.projection.MediaProjectionManager::class.java)
+                        val capture = if (android.os.Build.VERSION.SDK_INT >= 34)
+                            manager.createScreenCaptureIntent(android.media.projection.MediaProjectionConfig.createConfigForDefaultDisplay())
+                            else manager.createScreenCaptureIntent()
+                        startActivityForResult(capture,21)
+                    } else launchSession(null)
                 }.show()
         }
         button("Stop sharing") { FreefallService.instance?.stopSession() }

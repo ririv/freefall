@@ -55,6 +55,10 @@ class FreefallService : AccessibilityService() {
     private var lastTable = ""
     private var lastGrid: ByteArray? = null
     private var lastUiEvent = 0L
+    private var lastWindowEvent = 0L
+    private var useProjection = false
+    private var projectionVerified = 0L
+    private var verifiedPackage = ""
     private var fastUntil = 0L
     private var target = ""
     private var task = ""
@@ -93,6 +97,8 @@ class FreefallService : AccessibilityService() {
     private fun array(vararg values: Any) = JSONArray().apply { values.forEach { put(it) } }
     override fun onServiceConnected() { instance = this }
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {
+        if (active && event?.eventType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED)
+            lastWindowEvent = SystemClock.elapsedRealtime()
         if (active && event?.packageName?.toString() in allowedApps &&
             event?.eventType in setOf(AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED,
                 AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED, AccessibilityEvent.TYPE_VIEW_SCROLLED,
@@ -101,7 +107,7 @@ class FreefallService : AccessibilityService() {
     override fun onInterrupt() { stopSession() }
     override fun onDestroy() { stopSession(); instance = null; http.dispatcher.executorService.shutdown(); playback.shutdownNow(); super.onDestroy() }
 
-    fun startSession(pkgs: List<String>, request: String, allowDrive: Boolean, url: String, token: String, voice: Boolean, live: Boolean, config: DirectConfig? = null) {
+    fun startSession(pkgs: List<String>, request: String, allowDrive: Boolean, url: String, token: String, voice: Boolean, live: Boolean, config: DirectConfig? = null, projection: Boolean = false) {
         stopSession()
         epoch++
         val generation = epoch
@@ -110,6 +116,7 @@ class FreefallService : AccessibilityService() {
         target = pkgs.first(); task = request; drive = allowDrive; started = SystemClock.elapsedRealtime()
         lastAllowed = started; lastCapturePackage = ""
         voiceEnabled = voice; liveRequested = live; liveReady = false; audioSequence.set(0)
+        useProjection = projection; projectionVerified = 0; verifiedPackage = ""; lastWindowEvent = started
         active = true; entered = false; seq = 0; sentTask = false; captureBusy = false
         frames.clear(); seen.clear()
         lastPublished = 0.0; lastTable = ""; lastGrid = null; lastUiEvent = started; fastUntil = started + 2000
@@ -207,6 +214,7 @@ class FreefallService : AccessibilityService() {
     fun stopSession(notify: Boolean = true) {
         if (active && notify) send("computer.input.nack", json("scope" to "escape", "cmd_ids" to array(), "released" to array()))
         active = false; epoch++; pending = false; captureBusy = false
+        useProjection = false; stopService(Intent(this,ProjectionService::class.java))
         direct?.close(); direct = null; directBusy = false; directId = null; directTask = ""; directHistory.clear()
         tts?.stop(); tts?.shutdown(); tts = null; ttsReady = false
         endVoice(); recorder = null
@@ -240,7 +248,8 @@ class FreefallService : AccessibilityService() {
         val clock = SystemClock.elapsedRealtime()
         val fast = clock < fastUntil || clock-lastUiEvent < 1500 || recording || liveReady ||
             (direct != null && directTask.isNotBlank())
-        main.postDelayed({ tick(gen) }, if (fast) 400 else 900)
+        main.postDelayed({ tick(gen) }, if (fast) (if (useProjection) 160 else 400) else 900)
+        if (useProjection && !ProjectionService.ready && entered) { fail("Screen sharing ended"); return }
         if (SystemClock.elapsedRealtime() - started > 10 * 60_000) { fail("Session expired"); return }
         val root = foreground()
         if (root == null) {
@@ -258,11 +267,24 @@ class FreefallService : AccessibilityService() {
         captureBusy = true
         val capturedAt = now()
         val capturedPackage = target
+        // A window transition and periodic check use the accessibility API first.
+        // A protected-window failure terminates the session, never falls back to projection.
+        val verified = useProjection && ProjectionService.ready && verifiedPackage == capturedPackage &&
+            projectionVerified >= lastWindowEvent && clock-projectionVerified < 1000
+        if (verified) {
+            val p = ProjectionService.instance
+            if (p == null) { captureBusy = false; return }
+            p.capture { raw ->
+                if (raw == null) { if (gen == epoch) captureBusy = false; return@capture }
+                processFrame(raw,gen,capturedPackage,capturedAt,true)
+            }
+            return
+        }
+        val verificationStarted = clock
         takeScreenshot(android.view.Display.DEFAULT_DISPLAY, mainExecutor, object : TakeScreenshotCallback {
             override fun onFailure(errorCode: Int) {
                 if (gen != epoch) return
                 captureBusy = false
-                // Android rate limits accessibility screenshots. Retry only that specific transient error.
                 if (errorCode == ERROR_TAKE_SCREENSHOT_INTERVAL_TIME_SHORT) return
                 fail("Screen capture unavailable ($errorCode)")
             }
@@ -270,16 +292,30 @@ class FreefallService : AccessibilityService() {
                 val buffer = result.hardwareBuffer
                 try {
                     if (!active || gen != epoch) return
-                    val current = foreground() ?: return
-                    if (current.packageName?.toString() != capturedPackage) return
-                    target = capturedPackage
-                    if (secure(current)) { fail("Sensitive screen"); return }
-                    val hardware = Bitmap.wrapHardwareBuffer(buffer, result.colorSpace) ?: return
-                    val raw = hardware.copy(Bitmap.Config.ARGB_8888, false)
-                    hardware.recycle()
+                    val hardware = Bitmap.wrapHardwareBuffer(buffer,result.colorSpace) ?: return
+                    val raw = try { hardware.copy(Bitmap.Config.ARGB_8888,false) } finally { hardware.recycle() }
+                    if (useProjection && verificationStarted >= lastWindowEvent &&
+                        foreground()?.packageName?.toString() == capturedPackage) {
+                        projectionVerified = verificationStarted; verifiedPackage = capturedPackage
+                    }
+                    processFrame(raw,gen,capturedPackage,capturedAt,false)
+                } catch (_: Exception) { if (gen == epoch) fail("Capture failed") }
+                finally { buffer.close(); if (gen == epoch) captureBusy = false }
+            }
+        })
+    }
+    private fun processFrame(raw: Bitmap, gen: Int, capturedPackage: String, capturedAt: Double, projected: Boolean) {
+        var scaledForCleanup: Bitmap? = null
+        try {
+            if (!active || gen != epoch || pending) return
+            val current = foreground() ?: return
+            if (current.packageName?.toString() != capturedPackage) return
+            if (projected && (projectionVerified < lastWindowEvent || !ProjectionService.ready)) return
+            target = capturedPackage
+            if (secure(current)) { fail("Sensitive screen"); return }
                     val ratio = minOf(1.0, 1280.0 / maxOf(raw.width, raw.height))
                     val w = (raw.width * ratio).roundToInt(); val h = (raw.height * ratio).roundToInt()
-                    val scaled = Bitmap.createScaledBitmap(raw, w, h, true)
+                    val scaled = Bitmap.createScaledBitmap(raw, w, h, true).also { scaledForCleanup = it }
                     val sample = Bitmap.createScaledBitmap(scaled,VisualGuard.EDGE,VisualGuard.EDGE,true)
                     val pixels = IntArray(VisualGuard.EDGE*VisualGuard.EDGE)
                     sample.getPixels(pixels,0,VisualGuard.EDGE,0,0,VisualGuard.EDGE,VisualGuard.EDGE)
@@ -288,6 +324,7 @@ class FreefallService : AccessibilityService() {
                         ((77*((rgb shr 16) and 255)+150*((rgb shr 8) and 255)+29*(rgb and 255)) shr 8).toByte()
                     }
                     if (sample !== scaled && sample !== raw) sample.recycle()
+                    if (projected && grid.all { (it.toInt() and 255) < 8 }) { fail("Blank or protected projection"); return }
                     val realW = raw.width; val realH = raw.height
                     val captured = capturedAt
                     val table = JSONArray()
@@ -300,13 +337,8 @@ class FreefallService : AccessibilityService() {
                     // frames on static screens, but publish a heartbeat and on post-action refresh.
                     val publish = changed || captured-lastPublished >= 1.2 || !sentTask ||
                         (direct != null && directTask.isNotBlank() && !directBusy)
-                    val payload = try {
-                        if (!publish) return
-                        ByteArrayOutputStream().use { scaled.compress(Bitmap.CompressFormat.JPEG, 80, it); it.toByteArray() }
-                    } finally {
-                        if (scaled !== raw) scaled.recycle()
-                        raw.recycle()
-                    }
+                    if (!publish) return
+                    val payload = ByteArrayOutputStream().use { scaled.compress(Bitmap.CompressFormat.JPEG, 80, it); it.toByteArray() }
                     val n = ++seq
                     if (lastCapturePackage != capturedPackage) {
                         frames.clear()
@@ -314,7 +346,7 @@ class FreefallService : AccessibilityService() {
                     }
                     val snapshot = Snapshot(n, w, h, realW, realH, captured, capturedPackage, grid, refs)
                     frames[n] = snapshot
-                    while (frames.size > 80) frames.remove(frames.keys.first())
+                    while (frames.size > (if (useProjection) 160 else 80)) frames.remove(frames.keys.first())
                     lastPublished = captured; lastTable = signature; lastGrid = grid
                     if (direct != null) {
                         if (!sentTask && directTask.isBlank()) update("Ready · hold Talk")
@@ -343,10 +375,12 @@ class FreefallService : AccessibilityService() {
                             update(if (drive) "Working automatically" else "Dry run")
                         } else update("Ready · hold Talk")
                     }
-                } catch (_: Exception) { if (gen == epoch) fail("Capture failed") }
-                finally { buffer.close(); if (gen == epoch) captureBusy = false }
-            }
-        })
+        } catch (_: Exception) { if (gen == epoch) fail("Capture failed") }
+        finally {
+            if (scaledForCleanup != null && scaledForCleanup !== raw) scaledForCleanup?.recycle()
+            raw.recycle()
+            if (gen == epoch) captureBusy = false
+        }
     }
     private fun role(n: AccessibilityNodeInfo) = when {
         n.isEditable -> "field"
