@@ -71,7 +71,7 @@ class FreefallService : AccessibilityService() {
     private val seen = HashSet<String>()
     private data class NodeRef(val path: List<Int>, val id: String, val role: String, val title: String, val bounds: Rect)
     private data class Snapshot(val seq: Int, val width: Int, val height: Int, val realW: Int, val realH: Int,
-                                val time: Double, val pkg: String, val refs: Map<Int, NodeRef>)
+                                val time: Double, val pkg: String, val grid: ByteArray, val refs: Map<Int, NodeRef>)
     private fun now() = SystemClock.elapsedRealtime() / 1000.0
     private fun json(vararg pairs: Pair<String, Any?>) = JSONObject().apply { pairs.forEach { (k,v) -> put(k, v ?: JSONObject.NULL) } }
     private fun array(vararg values: Any) = JSONArray().apply { values.forEach { put(it) } }
@@ -238,6 +238,14 @@ class FreefallService : AccessibilityService() {
                     val ratio = minOf(1.0, 1280.0 / maxOf(raw.width, raw.height))
                     val w = (raw.width * ratio).roundToInt(); val h = (raw.height * ratio).roundToInt()
                     val scaled = Bitmap.createScaledBitmap(raw, w, h, true)
+                    val sample = Bitmap.createScaledBitmap(scaled,VisualGuard.EDGE,VisualGuard.EDGE,true)
+                    val pixels = IntArray(VisualGuard.EDGE*VisualGuard.EDGE)
+                    sample.getPixels(pixels,0,VisualGuard.EDGE,0,0,VisualGuard.EDGE,VisualGuard.EDGE)
+                    val grid = ByteArray(pixels.size) { i ->
+                        val rgb = pixels[i]
+                        ((77*((rgb shr 16) and 255)+150*((rgb shr 8) and 255)+29*(rgb and 255)) shr 8).toByte()
+                    }
+                    if (sample !== scaled && sample !== raw) sample.recycle()
                     val payload = ByteArrayOutputStream().use { scaled.compress(Bitmap.CompressFormat.JPEG, 80, it); it.toByteArray() }
                     val realW = raw.width; val realH = raw.height
                     if (scaled !== raw) scaled.recycle()
@@ -250,7 +258,7 @@ class FreefallService : AccessibilityService() {
                         frames.clear()
                         lastCapturePackage = capturedPackage
                     }
-                    val snapshot = Snapshot(n, w, h, realW, realH, captured, capturedPackage, refs)
+                    val snapshot = Snapshot(n, w, h, realW, realH, captured, capturedPackage, grid, refs)
                     frames[n] = snapshot
                     while (frames.size > 12) frames.remove(frames.keys.first())
                     if ((socket?.queueSize() ?: Long.MAX_VALUE) > 2_000_000L ||
@@ -458,19 +466,43 @@ class FreefallService : AccessibilityService() {
         val start = point(a.args[0],a.args[1]) ?: run { ack(id,false,"invalid_target"); return }
         val hit = f.refs.values.filter { it.bounds.contains(start.first.toInt(), start.second.toInt()) }
             .minByOrNull { it.bounds.width().toLong()*it.bounds.height() }
-        if (hit == null) { ack(id,false,"no_accessible_target"); return }
-        var current: AccessibilityNodeInfo? = root
-        for (i in hit.path) current = current?.getChild(i)
-        val bounds = Rect(); current?.getBoundsInScreen(bounds)
-        if (current == null || current.isPassword || !current.isVisibleToUser || !current.isEnabled ||
-            current.packageName?.toString() != target || current.viewIdResourceName.orEmpty() != hit.id ||
-            title(current) != hit.title || bounds != hit.bounds) { ack(id,false,"stale_target"); return }
+        if (hit != null) {
+            var current: AccessibilityNodeInfo? = root
+            for (i in hit.path) current = current?.getChild(i)
+            val bounds = Rect(); current?.getBoundsInScreen(bounds)
+            if (current == null || current.isPassword || !current.isVisibleToUser || !current.isEnabled ||
+                current.packageName?.toString() != target || current.viewIdResourceName.orEmpty() != hit.id ||
+                title(current) != hit.title || bounds != hit.bounds) { ack(id,false,"stale_target"); return }
+        } else {
+            // Canvas/custom controls often have no AX child. Allow visual input only
+            // if a newer frame confirms the local image region has not changed.
+            val rect = Rect(); root.getBoundsInScreen(rect)
+            val margin = (resources.displayMetrics.density * 32).toInt()
+            rect.inset(0,margin)
+            if (latest.seq <= f.seq || now()-latest.time > 1.5 ||
+                !rect.contains(start.first.toInt(),start.second.toInt()) ||
+                !VisualGuard.unchanged(f.grid,latest.grid,a.args[0],a.args[1],f.width,f.height)) {
+                ack(id,false,"stale_target"); return
+            }
+        }
         val end = when (a.verb) {
             "drag" -> point(a.args[2],a.args[3])
             "scroll" -> point((a.args[0].toLong()-a.args[2]).coerceIn(0L,(f.width-1).toLong()).toInt(),
                 (a.args[1].toLong()-a.args[3]).coerceIn(0L,(f.height-1).toLong()).toInt())
             else -> start
         } ?: run { ack(id,false,"invalid_target"); return }
+        val rootRect = Rect(); root.getBoundsInScreen(rootRect)
+        if (!rootRect.contains(end.first.toInt(),end.second.toInt())) { ack(id,false,"off_target_window"); return }
+        // A drag crossing our own overlay could hit its controls, even if both endpoints are outside.
+        if (end != start) {
+            val pos = IntArray(2); overlay?.getLocationOnScreen(pos)
+            val o = overlay
+            if (o != null && (0..40).any { i ->
+                    val px = start.first+(end.first-start.first)*i/40f
+                    val py = start.second+(end.second-start.second)*i/40f
+                    px >= pos[0] && px < pos[0]+o.width && py >= pos[1] && py < pos[1]+o.height
+                }) { ack(id,false,"off_target_window"); return }
+        }
         if (a.verb !in setOf("click", "double", "drag", "scroll")) { ack(id,false,"unsupported"); return }
         val path = Path().apply { moveTo(start.first,start.second); if (end != start) lineTo(end.first,end.second) }
         val builder = GestureDescription.Builder().addStroke(GestureDescription.StrokeDescription(path,0,

@@ -21,7 +21,10 @@ def test_remote_session_token_is_not_owner_token():
     assert Hub(Config()).session_authorized(Headers())
 
 
-def test_android_multi_app_scope():
+def test_android_multi_app_scope(monkeypatch):
+    import brain_host
+
+    brain_host.as_brain_host(monkeypatch, "linux")
     class Socket:
         async def send(self, _):
             pass
@@ -45,5 +48,31 @@ def test_android_multi_app_scope():
         with pytest.raises(ValueError):
             await bad.create({"mode": "dry-run", "modes": ["dry-run"], "platform": "android",
                               "capture": "screen", "android_apps": ["https://not-a-package"]})
+
+    asyncio.run(run())
+
+
+def test_remote_websocket_rejects_bad_token_and_accepts_bearer():
+    from websockets.asyncio.client import connect
+    from websockets.asyncio.server import serve
+    from websockets.exceptions import ConnectionClosed
+
+    async def run():
+        token = "s" * 32
+        hub = Hub(Config(provider="fake:demo", decider="local"), session_token=token)
+        async with serve(hub.websocket, "127.0.0.1", 0) as listener:
+            port = listener.sockets[0].getsockname()[1]
+            uri = f"ws://127.0.0.1:{port}/v1/session"
+            async with connect(uri, additional_headers={"Authorization": "Bearer wrong"}) as ws:
+                with pytest.raises(ConnectionClosed) as closed:
+                    await ws.recv()
+                assert closed.value.rcvd.code == 1008
+            async with connect(uri, additional_headers={"Authorization": f"Bearer {token}"}) as ws:
+                await ws.send(json.dumps({"type": "session.create", "data": {
+                    "mode": "dry-run", "modes": ["dry-run"], "platform": "android",
+                    "capture": "screen", "android_apps": ["com.example.one"],
+                }}))
+                message = json.loads(await asyncio.wait_for(ws.recv(), 3))
+                assert message["type"] == "session.created"
 
     asyncio.run(run())

@@ -23,6 +23,15 @@ class WireTest {
         assertNotNull(Endpoint.validate("wss://user@example.org/v1/session", token))
         assertNotNull(Endpoint.validate("wss://example.org/v1/session", "a".repeat(31)))
     }
+    @Test fun visualStaleness() {
+        val a = ByteArray(VisualGuard.EDGE*VisualGuard.EDGE)
+        val b = a.copyOf()
+        assertTrue(VisualGuard.unchanged(a,b,50,50,100,100))
+        b[80*VisualGuard.EDGE+80] = 50
+        assertFalse(VisualGuard.unchanged(a,b,50,50,100,100))
+        assertTrue(VisualGuard.unchanged(a,b,10,10,100,100))
+        assertFalse(VisualGuard.unchanged(a,b,-1,0,100,100))
+    }
     @Test fun strictParser() {
         assertEquals(Action("click", listOf(12, 30)), Lines.parse("click 12 30 left"))
         assertEquals(Action("type", text = "こんにちは", element = 2), Lines.parse("type #2 \"こんにちは\""))

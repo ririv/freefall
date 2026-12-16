@@ -12,6 +12,7 @@ import json
 import logging
 import os
 import secrets
+import ssl
 import struct
 import sys
 import tempfile
@@ -221,9 +222,17 @@ async def serve(host, port, cfg):
     token = os.environ.pop("FREEFALL_SESSION_TOKEN", None)
     if token is not None and (not 32 <= len(token) <= 256 or not token.isascii() or not all(33 <= ord(c) <= 126 for c in token)):
         raise ValueError("FREEFALL_SESSION_TOKEN must be 32-256 printable non-space ASCII characters")
+    cert, key = os.environ.pop("FREEFALL_TLS_CERT", None), os.environ.pop("FREEFALL_TLS_KEY", None)
+    tls = None
+    if cert or key:
+        if not cert or not key or not token:
+            raise ValueError("direct TLS requires FREEFALL_TLS_CERT, FREEFALL_TLS_KEY and FREEFALL_SESSION_TOKEN")
+        tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        tls.minimum_version = ssl.TLSVersion.TLSv1_2
+        tls.load_cert_chain(cert, key)
     hub = Hub(cfg, owner_token=take_owner_token(), session_token=token)
     path = socket_path(port)
-    async with listen(hub.websocket, host, port, max_size=8 << 20, origins=[None], logger=ws_logger()):
+    async with listen(hub.websocket, host, port, max_size=8 << 20, origins=[None], logger=ws_logger(), ssl=tls):
         if sys.platform == "win32":
             control = await _start_windows_control(hub, path)
         else:

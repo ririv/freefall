@@ -24,6 +24,16 @@ For example, a Caddyfile on that server:
         reverse_proxy /v1/session 127.0.0.1:8765
     }
 
+Alternatively, terminate TLS in Brain directly using a certificate trusted by
+Android:
+
+    export FREEFALL_TLS_CERT=/path/to/fullchain.pem
+    export FREEFALL_TLS_KEY=/path/to/privkey.pem
+    freefall serve --host 0.0.0.0 --port 8765 --provider <your-provider>
+
+Then use `wss://brain.example.com:8765/v1/session`. Direct TLS requires the
+session token, cert and key. Never expose a cleartext Brain port to the Internet.
+
 In the Android app enter `wss://brain.example.com/v1/session` and the token.
 The APK validates TLS normally, requires a token for remote connections,
 rejects cleartext remote endpoints/redirects, and does not save the token.
@@ -75,8 +85,9 @@ Open this directory in Android Studio (JDK 17, Android SDK 35); or use Gradle
   period; secure windows, loss of permissions/connection and Stop fail closed.
 - Current implementation uses accessibility screenshot API (approximately
   1.7 capture attempts/sec), not MediaProjection video. Coordinate actions
-  require a matching accessible target; arbitrary canvas and inaccessible
-  UI, split-screen, overlays, orientation changes mid-command and production
+  revalidate accessible targets, with a recent image-region comparison for
+  custom controls that expose no AX element. Split-screen, overlays,
+  orientation changes mid-command and production
   signing remain limitations. Google Play restricts autonomous Accessibility
   API use; do not misrepresent this as a verified accessibility tool.
 - CI tests parser and endpoint validation, builds a debug APK. Actual device

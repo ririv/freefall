@@ -81,8 +81,22 @@ class MainActivity : Activity() {
                         try { startForegroundService(Intent(this, MicService::class.java)) }
                         catch (_: Exception) { service.stopSession(); Toast.makeText(this,"Cannot start microphone service",Toast.LENGTH_LONG).show(); return@setPositiveButton }
                     }
-                    val launch = packageManager.getLaunchIntentForPackage(pkgs.first())
-                    if (launch != null) startActivity(launch) else moveTaskToBack(true)
+                    // Keep the Activity visible until Android grants while-in-use microphone service access.
+                    val deadline = android.os.SystemClock.elapsedRealtime() + 4000
+                    fun launchWhenReady() {
+                        if (voice.isChecked && !MicService.ready) {
+                            if (android.os.SystemClock.elapsedRealtime() < deadline) {
+                                android.os.Handler(mainLooper).postDelayed({ launchWhenReady() },100)
+                            } else {
+                                service.stopSession()
+                                Toast.makeText(this,"Microphone service did not start",Toast.LENGTH_LONG).show()
+                            }
+                            return
+                        }
+                        val launch = packageManager.getLaunchIntentForPackage(pkgs.first())
+                        if (launch != null) startActivity(launch) else moveTaskToBack(true)
+                    }
+                    launchWhenReady()
                 }.show()
         }
         button("Stop sharing") { FreefallService.instance?.stopSession() }
