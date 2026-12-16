@@ -113,7 +113,9 @@ or the existing remote Brain.
 
 For direct voice, enable hold-to-talk and specify the transcription model
 (e.g. whisper-1 on a supporting endpoint). Audio is encoded as a 24 kHz mono
-WAV and uploaded to `/audio/transcriptions` on the same API base. Android
+WAV and uploaded to `/audio/transcriptions` on the same API base. A lightweight
+energy-based VAD ends the utterance after 1.2 seconds of quiet (or release)
+and skips clips with no detected speech. Android
 TTS reads the final answer using the installed speech engine (which may use
 its own network service). Direct Live/Realtime and standalone direct MCP
 are not yet implemented; the existing remote modes remain available.

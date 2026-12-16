@@ -644,6 +644,7 @@ class FreefallService : AccessibilityService() {
         audioWorker = Thread {
             val localBrain = direct
             val pcm = ByteArrayOutputStream()
+            val vad = VoiceActivity()
             val buf = ByteArray(2400); val until = SystemClock.elapsedRealtime()+30_000
             try {
                 while (active && gen == epoch && recording && SystemClock.elapsedRealtime() < until) {
@@ -653,6 +654,7 @@ class FreefallService : AccessibilityService() {
                     if (localBrain != null) {
                         if (pcm.size()+n > 1_440_000) break
                         pcm.write(buf,0,n-n%2)
+                        if (vad.accept(buf,n)) break
                         continue
                     }
                     val ws = socket ?: break
@@ -666,7 +668,7 @@ class FreefallService : AccessibilityService() {
                     if (gen == epoch && active) {
                         recording = false; recorder = null
                         if (localBrain != null) {
-                            if (foreground()?.let { !secure(it) } != true || pcm.size() < 4800) { update("No speech captured"); return@post }
+                            if (foreground()?.let { !secure(it) } != true || pcm.size() < 4800 || !vad.heardSpeech) { update("No speech captured"); return@post }
                             directBusy = true; update("Transcribing")
                             localBrain.transcribe(pcm.toByteArray()) { result -> main.post transcript@{
                                 if (!active || gen != epoch) return@transcript

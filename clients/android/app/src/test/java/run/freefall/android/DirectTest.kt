@@ -30,6 +30,15 @@ class DirectTest {
         assertTrue(FrameGate.changed(old,same))
         assertTrue(FrameGate.changed(null,same))
     }
+    @Test fun voiceEndpoint() {
+        val detector = VoiceActivity()
+        val silence = ByteArray(2400)
+        val voice = ByteArray(2400) { if (it % 2 == 0) 0 else 8 }
+        repeat(4) { assertFalse(detector.accept(voice,voice.size)) }
+        assertTrue(detector.heardSpeech)
+        repeat(23) { assertFalse(detector.accept(silence,silence.size)) }
+        assertTrue(detector.accept(silence,silence.size))
+    }
     @Test fun riskWords() {
         assertTrue(RiskWords.matches("Send message"))
         assertTrue(RiskWords.matches("删除"))

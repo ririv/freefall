@@ -11,7 +11,7 @@ import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.util.concurrent.atomic.AtomicBoolean
 
-data class DirectConfig(val base: String, val key: String, val model: String, val sttModel: String, val speak: Boolean) {
+class DirectConfig(val base: String, val key: String, val model: String, val sttModel: String, val speak: Boolean) {
     fun validation(): String? {
         val uri = try { URI(base) } catch (_: Exception) { return "Invalid model Base URL" }
         if (uri.scheme != "https" || uri.host.isNullOrBlank() || uri.rawUserInfo != null ||
