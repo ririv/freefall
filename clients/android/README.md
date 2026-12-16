@@ -1,8 +1,35 @@
-# Freefall Android (experimental)
+# Freefall Android
 
-Native Android 11+ client for the Freefall Python Brain. It uses the
-AccessibilityService screenshot API, not MediaProjection, plus accessibility
-nodes and touch gestures. No root, device admin or hidden permissions.
+Native Android 11+ client for the Freefall Python Brain. No root, device
+admin or hidden permissions. This is an experimental development build,
+not a production app or a Play Store distribution.
+
+## Connect remotely (recommended)
+
+Run the Brain on a trusted server with a real model and local model API keys.
+Set `drive_allowed = true` in the Brain's Freefall configuration to authorize
+automated device input. Keep confirmations enabled so risky actions can ask
+the user. Set the separate session authentication token; it is not an owner
+token and does not grant owner privileges.
+
+    export FREEFALL_SESSION_TOKEN="$(openssl rand -hex 32)"
+    freefall serve --host 127.0.0.1 --port 8765 --provider <your-provider> --decider <your-decider>
+
+Do not share the token publicly. Keep the Python WebSocket listener on
+loopback and expose it through an HTTPS/TLS reverse proxy with a trusted
+certificate that preserves the Authorization header and WebSocket upgrade.
+For example, a Caddyfile on that server:
+
+    brain.example.com {
+        reverse_proxy /v1/session 127.0.0.1:8765
+    }
+
+In the Android app enter `wss://brain.example.com/v1/session` and the token.
+The APK validates TLS normally, requires a token for remote connections,
+rejects cleartext remote endpoints/redirects, and does not save the token.
+The Brain checks the token on every WebSocket when configured. For local
+development, `adb reverse tcp:8765 tcp:8765` and
+`ws://127.0.0.1:8765/v1/session` with the optional local token still work.
 
 ## Build
 
@@ -10,54 +37,49 @@ Open this directory in Android Studio (JDK 17, Android SDK 35); or use Gradle
 8.9 and run:
 
     gradle :app:testDebugUnitTest :app:assembleDebug
-
-Install the debug APK on a test device with USB debugging enabled:
-
     adb install app/build/outputs/apk/debug/app-debug.apk
-    adb reverse tcp:8765 tcp:8765
 
-In the root of this fork, install and start the Python brain on loopback
-with a configured model provider and key. For a non-acting smoke test:
+## Use
 
-    freefall serve --provider fake:demo --decider local
+1. Enable Freefall accessibility in system settings. Configure endpoint/token.
+2. Add the exact installed app package IDs separated by comma, up to 20.
+   The first app opens at session start; `open "package.id"` can move between
+   the chosen apps. No unapproved application can be opened or acted in.
+3. Enter a text task or enable hold-to-talk. Keep automatic actions enabled
+   for Drive; uncheck it to preview (Dry-run). Confirm the session disclosure.
+4. Normal actions execute without per-action prompts. Brain risk confirmations
+   remain interactive and default to denial unless approved. Stop always
+   disconnects and cancels the current task.
+5. To use voice, grant microphone permission when requested. Hold Talk in
+   the overlay, release to submit 24 kHz mono PCM to Brain STT. You can issue
+   another spoken request when the current task ends. With Live mode selected,
+   leave the initial text task blank and configure a supported Brain Live
+   provider; audio streams while Talk is held, with spoken model output.
+   Recording is tied to a visible microphone foreground-service notification.
 
-For drive mode, use a real provider and set `drive_allowed = true` in your
-local Freefall config (the default is false). Do not expose Brain on a public
-interface. The APK only connects to 127.0.0.1:8765 through ADB reverse. No keys
-are stored in the APK.
+## Features and limitations
 
-1. Open Freefall and enable its accessibility service in the system UI.
-2. Enter the exact target package and a typed request. Leave drive unchecked
-   for the first dry run. Read and accept the screen-sharing disclosure.
-3. Open that target app yourself within 60 seconds. A visible overlay offers
-   stop and displays progress. In drive mode every actual action requires a
-   separate approval. The brain may also request risk confirmation.
-4. Stop to disconnect. Leaving the target app, a password field, capture
-   failure, connection failure, or 10 minutes elapsed also stops the session.
+- Authenticated WSS to a configurable remote Brain; loopback remains optional.
+- Screen/AX updates over v1 media and JSON wire; Android app scope is included
+  in session creation and planner/Live prompt. Fresh named elements and
+  matching foreground package are checked before input.
+- Coordinate taps, double taps, swipes and drags, AX press/focus/set text,
+  Back, opening user-approved apps, wait, inspect and text feedback.
+- Automatic execution of routine actions after explicit session opt-in;
+  no per-action client approval. No password/secure screen bypass.
+- 30-second push-to-talk audio, optional Live multimodal backend, and PCM
+  voice playback. Live depends on the configured server provider/API quota.
+- Full-display screenshots may include system overlays and notifications;
+  this is not app-only/private capture. Screen/audio may reach model provider.
+  Leaving authorized apps pauses capture and stops after a short grace
+  period; secure windows, loss of permissions/connection and Stop fail closed.
+- Current implementation uses accessibility screenshot API (approximately
+  1.7 capture attempts/sec), not MediaProjection video. Coordinate actions
+  require a matching accessible target; arbitrary canvas and inaccessible
+  UI, split-screen, overlays, orientation changes mid-command and production
+  signing remain limitations. Google Play restricts autonomous Accessibility
+  API use; do not misrepresent this as a verified accessibility tool.
+- CI tests parser and endpoint validation, builds a debug APK. Actual device
+  compatibility, audio, network deployment and end-to-end real model tasks
+  require device and server tests.
 
-## v0.1 scope
-
-- JPEG frames using v1 binary header; frame metadata, AX table and command ACKs.
-- Read visible non-password elements of one bound foreground package.
-- Strict DSL subset: coordinate tap, double tap, drag and swipe, AX press/focus
-  and set text, wait, inspect/move as non-acting feedback, say/done.
-- Coordinate gestures require an identifiable, still-matching accessible
-  target; unsupported commands and stale elements fail closed.
-- Dry-run default; drive requires explicit user opt-in and per-action approval.
-- Full-display screenshots may include notifications/system UI; this is NOT
-  Private/app-only capture. The selected target must be foreground. Avoid
-  sensitive screens. Secure screenshot failures are not bypassed.
-- No autonomous app switching, remote network listener, Live, voice input,
-  background operation, drawing, multi-window support, or production signing
-  yet. Orientation changes mid-command and custom inaccessible UI are not
-  supported reliably. This preview has not been device-validated.
-- Intended for local development/testing. Google Play restricts autonomous
-  Accessibility API use; do not misrepresent this app as an accessibility tool
-  for people with disabilities or distribute without reviewing policy.
-
-## Verification
-
-Unit tests cover binary header and strict command parsing. The Android workflow
-builds a debug APK and runs those tests. Device acceptance: try dry-run, deny
-an action, approve a tap on a test app, verify password screens stop capture,
-switch apps to stop, and verify Stop prevents further actions.

@@ -3,6 +3,7 @@
 import asyncio
 import json
 import math
+import re
 import struct
 import sys
 import time
@@ -269,6 +270,7 @@ class Session:
         self.live = None
         # Set from session.create: the app the client aims input at, if any.
         self.target_app = None
+        self.android_apps: tuple[str, ...] = ()
         # What the client's frames show: "screen" (the whole display, the
         # default) or "app" (Private mode: only target_app's windows, masked
         # and cropped). The pointer lane needs "app": it never sees the whole
@@ -422,6 +424,16 @@ class Session:
         if platform is not None and platform not in PLATFORMS:
             raise ValueError("invalid platform")
         self.platform = platform
+        apps = data.get("android_apps")
+        if apps is not None:
+            if platform != "android" or not isinstance(apps, list) or not 1 <= len(apps) <= 20 or any(
+                not isinstance(app, str) or len(app) > 256 or not re.fullmatch(r"[A-Za-z][A-Za-z0-9_]*(\.[A-Za-z0-9_]+)+", app)
+                for app in apps
+            ):
+                raise ValueError("invalid Android app scope")
+            if self.target_app or self.capture_mode != "screen":
+                raise ValueError("Android app scope requires screen capture and no desktop target")
+            self.android_apps = tuple(dict.fromkeys(apps))
         if data.get("app_notes") is False:
             self.app_notes = False
         await self.emit(
@@ -686,6 +698,8 @@ class Session:
                 # A report without ax_focus means nothing is focused (or the
                 # client cannot tell): never keep an older focus.
                 self.state.pop("ax_focus", None)
+                if self.android_apps and d.get("frontmost_app") not in (*self.android_apps, None):
+                    raise ValueError("Android foreground outside scope")
                 self.state.update(d)
                 self.state_t = time.monotonic()
                 if "drive_consent" in d:
@@ -731,8 +745,8 @@ class Session:
             case "ax.elements":
                 # Only from a client bound to one target app: its tables hold
                 # that app's elements and nothing else (PROTOCOL.md).
-                if not self.target_app or self.local:
-                    raise ValueError("element tables need a client with a target app")
+                if self.local or not (self.target_app or self.android_apps):
+                    raise ValueError("element tables need a client with a target app or Android scope")
                 self.elements.receive(d)
             case "task.activate" | "task.dismiss" | "task.finish":
                 key = int(d["task_id"])
@@ -846,7 +860,7 @@ class Session:
             gate=WireGate(self, decision),
             printer=lambda _: None,
             pointer=None if guide else self.pointer(),  # the pointer lane clicks: never in Guide
-            elements=self.elements if self.target_app and not self.local else None,
+            elements=self.elements if (self.target_app or self.android_apps) and not self.local else None,
             app_notes=AppNotes.in_data_dir(cfg.data_dir) if self.app_notes and getattr(cfg, "data_dir", "") else None,
             telemetry=self.telemetry,
             config=BrainConfig(
@@ -868,6 +882,8 @@ class Session:
                 draw_visible="draw.visible" in self.capabilities and not self.local,
             ),
         )
+        if planning and self.android_apps:
+            b.hints.append('User-authorized Android package IDs: ' + ', '.join(self.android_apps) + '. Only open these exact packages.')
         if planning and not self.local and self.mode == "background" and resolve_platform(self.platform) == "macos":
             b.hints.append(BACKGROUND_HINT)
         if planning and self.draw_notes:
@@ -1231,7 +1247,7 @@ class Session:
                     grounder = None
             ax = self.ax_query if "ax.query" in self.capabilities else None
             decider = get_decider(cfg.decider, cfg)
-            elements = self.elements if self.target_app and not self.local else None
+            elements = self.elements if (self.target_app or self.android_apps) and not self.local else None
             resolver = Resolver(ax, grounder, self.ring.newest, chooser=decider, elements=elements)
             agent = LiveAgent(self, backend, resolver, decider, speak=speak)
             await agent.start()

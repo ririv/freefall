@@ -53,7 +53,7 @@ def take_owner_token() -> str | None:
 
 
 class Hub:
-    def __init__(self, cfg, owner_token=None):
+    def __init__(self, cfg, owner_token=None, session_token=None):
         self.cfg = cfg
         self.sessions = set()
         # A session that presents this token in session.create is the app
@@ -61,6 +61,7 @@ class Hub:
         # confirmations, the Live provider). Every other session can only
         # make them stricter than the brain's own config.
         self._owner_token = owner_token
+        self._session_token = session_token
 
     def is_owner(self, data) -> bool:
         presented = data.pop("owner_token", None)
@@ -69,7 +70,19 @@ class Hub:
             return False
         return hmac.compare_digest(presented.encode(), token.encode())
 
+    def session_authorized(self, headers) -> bool:
+        """Transport authentication for remote sessions, distinct from owner privileges."""
+        if self._session_token is None:
+            return True
+        supplied = headers.get_all("Authorization")
+        if len(supplied) != 1:
+            return False
+        return hmac.compare_digest(supplied[0].encode("utf-8"), ("Bearer " + self._session_token).encode("utf-8"))
+
     async def websocket(self, ws):
+        if not self.session_authorized(ws.request.headers):
+            await ws.close(1008, "session authentication required")
+            return
         if ws.request.path != "/v1/session":
             await ws.close(1008, "expected /v1/session")
             return
@@ -205,7 +218,10 @@ def ws_logger() -> logging.Logger:
 
 
 async def serve(host, port, cfg):
-    hub = Hub(cfg, owner_token=take_owner_token())
+    token = os.environ.pop("FREEFALL_SESSION_TOKEN", None)
+    if token is not None and (not 32 <= len(token) <= 256 or not token.isascii() or not all(33 <= ord(c) <= 126 for c in token)):
+        raise ValueError("FREEFALL_SESSION_TOKEN must be 32-256 printable non-space ASCII characters")
+    hub = Hub(cfg, owner_token=take_owner_token(), session_token=token)
     path = socket_path(port)
     async with listen(hub.websocket, host, port, max_size=8 << 20, origins=[None], logger=ws_logger()):
         if sys.platform == "win32":

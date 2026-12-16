@@ -148,7 +148,8 @@
         "capture": {"enum": ["screen", "app"]},
         "confirmations": {"type": "boolean"},
         "platform": {"enum": ["macos", "windows", "linux", "android"], "description": "The client platform: ctrl shortcuts on Windows and Linux, cmd on macOS, touch/element commands on Android. Absent: the brain assumes its own OS."},
-        "app_notes": {"type": "boolean"}
+        "app_notes": {"type": "boolean"},
+        "android_apps": {"type": "array", "minItems": 1, "maxItems": 20, "items": {"type": "string", "maxLength": 256}, "description": "Android-only package scope for a consented multi-app screen session."}
       },
       "examples": [{"client": "Freefall.app/0.2", "displays": [{"id": 1, "width_pt": 1512, "height_pt": 982, "scale": 2, "origin": [0, 0]}], "modes": ["dry-run"], "mode": "dry-run", "input_backend": "dry-run", "capabilities": ["ax.query", "ax.elements", "live", "voice.out"]}]
     },

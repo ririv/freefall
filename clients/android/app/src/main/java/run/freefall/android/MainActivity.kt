@@ -1,10 +1,13 @@
 package run.freefall.android
 
+import android.Manifest
 import android.app.Activity
 import android.app.AlertDialog
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.os.Bundle
 import android.provider.Settings
+import android.text.InputType
 import android.widget.*
 import android.view.ViewGroup
 
@@ -16,34 +19,70 @@ class MainActivity : Activity() {
             setPadding(32, 48, 32, 24)
         }
         fun label(s: String) { panel.addView(TextView(this).apply { text = s; textSize = 16f }) }
-        label("Freefall · Android preview")
-        label("Connect via USB: adb reverse tcp:8765 tcp:8765. Brain must listen on the computer's loopback.")
-        val target = EditText(this).apply { hint = "Target app package (e.g. com.android.chrome)"; setSingleLine() }
-        panel.addView(target)
-        val task = EditText(this).apply { hint = "What should Freefall do?"; minLines = 2 }
-        panel.addView(task)
-        val drive = CheckBox(this).apply { text = "Allow approved touch actions (otherwise dry-run)" }
+        fun field(h: String, secret: Boolean = false): EditText = EditText(this).apply {
+            hint = h
+            inputType = if (secret) InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD else InputType.TYPE_CLASS_TEXT
+            if (secret) { isSaveEnabled = false; importantForAutofill = android.view.View.IMPORTANT_FOR_AUTOFILL_NO }
+            panel.addView(this)
+        }
+        label("Freefall · Android")
+        label("Connect to your own Brain over authenticated WSS, or use USB adb reverse for development.")
+        val endpoint = field("wss://brain.example.com/v1/session").apply { setSingleLine(); setText(getPreferences(0).getString("endpoint", "")) }
+        val token = field("Brain session token (required for remote)", true).apply { setSingleLine() }
+        val targets = field("Allowed apps: com.android.chrome, ...").apply {
+            setText(getPreferences(0).getString("apps", "")); minLines = 2
+        }
+        val task = field("What should Freefall do? (optional with voice)").apply { minLines = 2 }
+        val drive = CheckBox(this).apply { text = "Automatically execute ordinary actions"; isChecked = true }
         panel.addView(drive)
+        val voice = CheckBox(this).apply { text = "Enable hold-to-talk microphone" }
+        panel.addView(voice)
+        val live = CheckBox(this).apply { text = "Live multimodal mode (requires voice and configured Live model)" }
+        panel.addView(live)
+        live.setOnCheckedChangeListener { _, checked -> if (checked) voice.isChecked = true }
+        voice.setOnCheckedChangeListener { _, checked -> if (!checked) live.isChecked = false }
         fun button(name: String, action: () -> Unit) {
             panel.addView(Button(this).apply { text = name; setOnClickListener { action() } })
         }
         button("Enable accessibility service") { startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)) }
-        button("Start task") {
+        button("Start session") {
             val service = FreefallService.instance
-            val pkg = target.text.toString().trim()
+            val pkgs = targets.text.toString().split(Regex("[,;\\s]+")).filter { it.isNotBlank() }.distinct()
             val request = task.text.toString().trim()
-            if (service == null || !pkg.matches(Regex("[A-Za-z][A-Za-z0-9_]*(\\.[A-Za-z0-9_]+)+")) ||
-                pkg == packageName || request.isBlank()) {
-                Toast.makeText(this, "Enable service; enter a different app package and task.", Toast.LENGTH_LONG).show()
+            val url = endpoint.text.toString().trim()
+            val secret = token.text.toString().trim()
+            val error = Endpoint.validate(url, secret)
+            if (error != null) { Toast.makeText(this,error,Toast.LENGTH_LONG).show(); return@button }
+            if (service == null || pkgs.isEmpty() || pkgs.size > 20 || pkgs.any {
+                    !it.matches(Regex("[A-Za-z][A-Za-z0-9_]*(\\.[A-Za-z0-9_]+)+")) || it == packageName ||
+                    packageManager.getLaunchIntentForPackage(it) == null
+                } || (!voice.isChecked && request.isBlank()) || (live.isChecked && request.isNotBlank())) {
+                Toast.makeText(this,"Enable service; enter installed launchable app packages. Live uses voice, not an initial text task.",Toast.LENGTH_LONG).show()
                 return@button
             }
-            AlertDialog.Builder(this).setTitle("Share screen with local Brain?")
-                .setMessage("Only while the selected app is foreground. Screenshots can include notifications or system overlays; the Brain may send them to your configured model provider. Password fields are excluded from the element table. Do not use with sensitive screens. Stop is always available.")
+            if (voice.isChecked && checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
+                requestPermissions(arrayOf(Manifest.permission.RECORD_AUDIO), 10)
+                Toast.makeText(this,"Grant microphone permission, then Start again.",Toast.LENGTH_LONG).show()
+                return@button
+            }
+            val host = java.net.URI(url).host
+            AlertDialog.Builder(this).setTitle("Start Freefall session?")
+                .setMessage("Screen and selected app elements will be sent to $host and may reach its configured model provider. Apps: ${pkgs.joinToString()}. " +
+                    (if (voice.isChecked) "Audio is sent while holding Talk. " else "") +
+                    (if (drive.isChecked) "Ordinary actions run automatically; the Brain can ask for risky actions. " else "Dry run: no device input. ") +
+                    "Stop is always visible. Avoid sensitive screens.")
                 .setNegativeButton("Cancel", null)
                 .setPositiveButton("Start") { _, _ ->
-                    service.startSession(pkg, request, drive.isChecked)
-                    // User opens target manually, no package visibility permissions needed.
-                    moveTaskToBack(true)
+                    getPreferences(0).edit().putString("endpoint",url).putString("apps",pkgs.joinToString(", ")).apply()
+                    // Token is never persisted. Keep it only in the WebSocket request.
+                    token.text.clear()
+                    service.startSession(pkgs, request, drive.isChecked, url, secret, voice.isChecked, live.isChecked)
+                    if (voice.isChecked) {
+                        try { startForegroundService(Intent(this, MicService::class.java)) }
+                        catch (_: Exception) { service.stopSession(); Toast.makeText(this,"Cannot start microphone service",Toast.LENGTH_LONG).show(); return@setPositiveButton }
+                    }
+                    val launch = packageManager.getLaunchIntentForPackage(pkgs.first())
+                    if (launch != null) startActivity(launch) else moveTaskToBack(true)
                 }.show()
         }
         button("Stop sharing") { FreefallService.instance?.stopSession() }

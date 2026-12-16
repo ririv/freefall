@@ -2,6 +2,12 @@ package run.freefall.android
 
 import android.accessibilityservice.AccessibilityService
 import android.accessibilityservice.GestureDescription
+import android.content.Intent
+import android.media.AudioRecord
+import android.media.AudioFormat
+import android.media.AudioTrack
+import android.media.MediaRecorder
+import android.media.AudioAttributes
 import android.graphics.Bitmap
 import android.graphics.Path
 import android.graphics.Rect
@@ -10,6 +16,12 @@ import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
 import android.view.Gravity
+import android.view.MotionEvent
+import okio.ByteString
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
+import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicInteger
 import android.view.WindowManager
 import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityNodeInfo
@@ -25,14 +37,27 @@ import kotlin.math.roundToInt
 class FreefallService : AccessibilityService() {
     companion object { @Volatile var instance: FreefallService? = null; private set }
     private val main = Handler(Looper.getMainLooper())
-    private val http = OkHttpClient.Builder().pingInterval(15, TimeUnit.SECONDS).build()
-    private var socket: WebSocket? = null
+    private val http = OkHttpClient.Builder().followRedirects(false).followSslRedirects(false).pingInterval(15, TimeUnit.SECONDS).build()
+    @Volatile private var socket: WebSocket? = null
     private var session: String? = null
     private var target = ""
     private var task = ""
     private var drive = false
-    private var active = false
-    private var epoch = 0
+    @Volatile private var active = false
+    @Volatile private var epoch = 0
+    private var allowedApps: Set<String> = emptySet()
+    private var voiceEnabled = false
+    private var liveRequested = false
+    private var liveReady = false
+    @Volatile private var recording = false
+    @Volatile private var recorder: AudioRecord? = null
+    private var audioWorker: Thread? = null
+    private val audioSequence = AtomicInteger()
+    private val playback = Executors.newSingleThreadExecutor()
+    private val queuedAudio = AtomicInteger()
+    @Volatile private var player: AudioTrack? = null
+    private var lastAllowed = 0L
+    private var lastCapturePackage = ""
     private var started = 0L
     private var seq = 0
     private var sentTask = false
@@ -46,39 +71,49 @@ class FreefallService : AccessibilityService() {
     private val seen = HashSet<String>()
     private data class NodeRef(val path: List<Int>, val id: String, val role: String, val title: String, val bounds: Rect)
     private data class Snapshot(val seq: Int, val width: Int, val height: Int, val realW: Int, val realH: Int,
-                                val time: Double, val refs: Map<Int, NodeRef>)
+                                val time: Double, val pkg: String, val refs: Map<Int, NodeRef>)
     private fun now() = SystemClock.elapsedRealtime() / 1000.0
     private fun json(vararg pairs: Pair<String, Any?>) = JSONObject().apply { pairs.forEach { (k,v) -> put(k, v ?: JSONObject.NULL) } }
     private fun array(vararg values: Any) = JSONArray().apply { values.forEach { put(it) } }
     override fun onServiceConnected() { instance = this }
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {}
     override fun onInterrupt() { stopSession() }
-    override fun onDestroy() { stopSession(); instance = null; http.dispatcher.executorService.shutdown(); super.onDestroy() }
+    override fun onDestroy() { stopSession(); instance = null; http.dispatcher.executorService.shutdown(); playback.shutdownNow(); super.onDestroy() }
 
-    fun startSession(pkg: String, request: String, allowDrive: Boolean) {
+    fun startSession(pkgs: List<String>, request: String, allowDrive: Boolean, url: String, token: String, voice: Boolean, live: Boolean) {
         stopSession()
         epoch++
         val generation = epoch
-        target = pkg; task = request; drive = allowDrive; started = SystemClock.elapsedRealtime()
+        if (Endpoint.validate(url, token) != null || pkgs.isEmpty()) return
+        allowedApps = pkgs.toSet()
+        target = pkgs.first(); task = request; drive = allowDrive; started = SystemClock.elapsedRealtime()
+        lastAllowed = started; lastCapturePackage = ""
+        voiceEnabled = voice; liveRequested = live; liveReady = false; audioSequence.set(0)
         active = true; entered = false; seq = 0; sentTask = false; captureBusy = false
         frames.clear(); seen.clear()
         try { showOverlay() } catch (_: Exception) { stopSession(); return }
-        update("Open $pkg")
-        socket = http.newWebSocket(Request.Builder().url("ws://127.0.0.1:8765/v1/session").build(),
+        update("Connecting to Brain")
+        val builder = Request.Builder().url(url)
+        if (token.isNotEmpty()) builder.header("Authorization", "Bearer $token")
+        socket = http.newWebSocket(builder.build(),
             object : WebSocketListener() {
                 override fun onOpen(ws: WebSocket, response: Response) { main.post {
                     if (!active || generation != epoch) { ws.close(1000, "stopped"); return@post }
-                    send("session.create", json("client" to "freefall-android/0.1", "platform" to "android",
+                    send("session.create", json("client" to "freefall-android/0.2", "platform" to "android",
                         "modes" to array("dry-run", "drive"), "mode" to if (drive) "drive" else "dry-run",
-                        "drive_consent" to drive, "confirmations" to true, "target_app" to target,
-                        "capture" to "screen", "capabilities" to array("ax.elements"),
+                        "drive_consent" to drive, "confirmations" to true,
+                        "android_apps" to JSONArray(allowedApps.toList()),
+                        "capture" to "screen", "capabilities" to if (liveRequested) array("ax.elements", "live", "voice.out") else array("ax.elements"),
                         "input_backend" to "android-accessibility", "app_notes" to false))
-                    update("Connected · open target app")
+                    update("Connected · open allowed app")
                 } }
                 override fun onMessage(ws: WebSocket, text: String) { main.post {
                     if (!active || generation != epoch) return@post
                     try { receive(JSONObject(text)) } catch (_: Exception) { stopSession() }
                 } }
+                override fun onMessage(ws: WebSocket, bytes: ByteString) {
+                    if (active && generation == epoch && liveRequested) playVoice(bytes, generation)
+                }
                 override fun onFailure(ws: WebSocket, t: Throwable, response: Response?) { main.post {
                     if (generation == epoch && active) fail("Brain connection failed")
                 } }
@@ -106,6 +141,19 @@ class FreefallService : AccessibilityService() {
         layout.addView(status)
         val stop = Button(this).apply { text = "Stop Freefall"; setOnClickListener { stopSession() } }
         layout.addView(stop)
+        if (voiceEnabled) {
+            val talk = Button(this).apply {
+                text = "Hold to talk"
+                setOnTouchListener { _, event ->
+                    when (event.actionMasked) {
+                        MotionEvent.ACTION_DOWN -> { beginVoice(); true }
+                        MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> { endVoice(); true }
+                        else -> true
+                    }
+                }
+            }
+            layout.addView(talk)
+        }
         decision = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
         layout.addView(decision)
         val p = WindowManager.LayoutParams(-2, -2, WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
@@ -123,6 +171,10 @@ class FreefallService : AccessibilityService() {
     fun stopSession(notify: Boolean = true) {
         if (active && notify) send("computer.input.nack", json("scope" to "escape", "cmd_ids" to array(), "released" to array()))
         active = false; epoch++; pending = false; captureBusy = false
+        endVoice(); recorder = null
+        stopService(Intent(this, MicService::class.java))
+        player?.let { try { it.pause(); it.flush(); it.release() } catch (_: Exception) {} }
+        player = null; liveReady = false; allowedApps = emptySet()
         socket?.close(1000, "user stopped"); socket = null; session = null
         frames.clear(); seen.clear()
         overlay?.let { try { (getSystemService(WINDOW_SERVICE) as WindowManager).removeView(it) } catch (_: Exception) {} }
@@ -130,7 +182,7 @@ class FreefallService : AccessibilityService() {
     }
     private fun foreground(): AccessibilityNodeInfo? {
         val root = rootInActiveWindow ?: return null
-        return root.takeIf { it.packageName?.toString() == target }
+        return root.takeIf { it.packageName?.toString() in allowedApps }
     }
     private fun secure(root: AccessibilityNodeInfo): Boolean {
         // Conservative: never capture a window displaying a password field.
@@ -151,14 +203,20 @@ class FreefallService : AccessibilityService() {
         if (SystemClock.elapsedRealtime() - started > 10 * 60_000) { fail("Session expired"); return }
         val root = foreground()
         if (root == null) {
-            if (entered || SystemClock.elapsedRealtime() - started > 60_000) fail("Target app is no longer foreground")
+            if (recording) endVoice()
+            if (SystemClock.elapsedRealtime() - lastAllowed > (if (entered) 8000 else 60_000))
+                fail("No approved app in foreground")
+            else if (!pending) update("Paused outside approved apps")
             return
         }
         entered = true
+        lastAllowed = SystemClock.elapsedRealtime()
+        target = root.packageName.toString()
         if (secure(root)) { fail("Screen contains a password field"); return }
         if (session == null || captureBusy || pending) return
         captureBusy = true
         val capturedAt = now()
+        val capturedPackage = target
         takeScreenshot(android.view.Display.DEFAULT_DISPLAY, mainExecutor, object : TakeScreenshotCallback {
             override fun onFailure(errorCode: Int) {
                 if (gen != epoch) return
@@ -170,7 +228,9 @@ class FreefallService : AccessibilityService() {
                 val buffer = result.hardwareBuffer
                 try {
                     if (!active || gen != epoch) return
-                    val current = foreground() ?: run { fail("Target changed during capture"); return }
+                    val current = foreground() ?: return
+                    if (current.packageName?.toString() != capturedPackage) return
+                    target = capturedPackage
                     if (secure(current)) { fail("Sensitive screen"); return }
                     val hardware = Bitmap.wrapHardwareBuffer(buffer, result.colorSpace) ?: return
                     val raw = hardware.copy(Bitmap.Config.ARGB_8888, false)
@@ -186,7 +246,11 @@ class FreefallService : AccessibilityService() {
                     val captured = capturedAt
                     val table = JSONArray()
                     val refs = collect(current, w, h, realW, realH, table)
-                    val snapshot = Snapshot(n, w, h, realW, realH, captured, refs)
+                    if (lastCapturePackage != capturedPackage) {
+                        frames.clear()
+                        lastCapturePackage = capturedPackage
+                    }
+                    val snapshot = Snapshot(n, w, h, realW, realH, captured, capturedPackage, refs)
                     frames[n] = snapshot
                     while (frames.size > 12) frames.remove(frames.keys.first())
                     if ((socket?.queueSize() ?: Long.MAX_VALUE) > 2_000_000L ||
@@ -195,14 +259,19 @@ class FreefallService : AccessibilityService() {
                     }
                     send("media.frame.meta", json("seq" to n, "width" to w, "height" to h, "display" to 0,
                         "scale" to 1, "captured" to captured))
-                    send("ax.elements", json("table" to "t$n", "frame_seq" to n, "frame" to array(w,h),
-                        "elements" to table, "truncated" to (refs.size >= 150)))
                     send("client.state", json("held" to array(), "pointer" to json("x" to w/2, "y" to h/2),
                         "frontmost_app" to target, "drive_consent" to drive))
+                    send("ax.elements", json("table" to "t$n", "frame_seq" to n, "frame" to array(w,h),
+                        "elements" to table, "truncated" to (refs.size >= 150)))
                     if (!sentTask) {
                         sentTask = true
-                        send("input.text.append", json("text" to task))
-                        update("Working · ${if (drive) "approve each action" else "dry run"}")
+                        if (liveRequested) {
+                            send("live.start", json("speak" to true))
+                            update("Starting Live")
+                        } else if (task.isNotBlank()) {
+                            send("input.text.append", json("text" to task))
+                            update(if (drive) "Working automatically" else "Dry run")
+                        } else update("Ready · hold Talk")
                     }
                 } catch (_: Exception) { if (gen == epoch) fail("Capture failed") }
                 finally { buffer.close(); if (gen == epoch) captureBusy = false }
@@ -250,15 +319,21 @@ class FreefallService : AccessibilityService() {
             "error" -> { if (!pending) update(d.optString("message", "Brain error")) }
             "task.updated" -> if (d.optString("title") == task && d.optString("state") in setOf("done", "stopped")) {
                 update(d.optString("state")); val gen = epoch
-                main.postDelayed({ if (gen == epoch) stopSession(false) }, 1200)
+                main.postDelayed({ if (gen == epoch && !voiceEnabled) stopSession(false) }, 1200)
             }
             "confirm.request" -> {
                 val id = d.getString("confirm_id")
-                // Brain's risk prompt is separate from the client's per-action consent.
+                // Only the Brain risk gate asks; everyday authorized actions execute directly.
                 approve("Brain: " + d.optString("summary"), minOf(20L, d.optLong("countdown_s", 20L)).coerceAtLeast(1)) {
                     send("confirm.reply", json("confirm_id" to id, "approved" to it))
                 }
             }
+            "live.state" -> {
+                liveReady = d.optBoolean("on")
+                update(if (liveReady) "Live ready · hold Talk" else d.optString("error", "Live stopped"))
+                if (!liveReady) endVoice()
+            }
+            "live.transcript" -> if (!pending) update(d.optString("text"))
             "computer.commands" -> {
                 val cmds = d.getJSONArray("cmds")
                 if (cmds.length() != 1) { fail("Unexpected command batch"); return }
@@ -284,9 +359,10 @@ class FreefallService : AccessibilityService() {
         container.addView(Button(this).apply { text = "Deny"; setOnClickListener { answer(false) } })
         main.postDelayed({ answer(false) }, timeout * 1000)
     }
-    private fun ack(id: String, ok: Boolean, error: String? = null) {
+    private fun ack(id: String, ok: Boolean, error: String? = null, openedApp: String? = null) {
         val r = json("cmd_id" to id, "ok" to ok, "at" to now())
         if (error != null) r.put("error", error)
+        if (openedApp != null) r.put("observed", json("opened_app" to openedApp))
         send("computer.command.results", json("results" to array(r)))
     }
     private fun handle(cmd: JSONObject) {
@@ -307,16 +383,34 @@ class FreefallService : AccessibilityService() {
         }
         val frame = frames[cmd.optInt("frame_seq")] ?: run { ack(id,false,"stale_target"); return }
         if (!drive) { update("Would: $line"); ack(id,true); return }
-        approve(line) { yes ->
-            if (!yes) ack(id,false,"user_denied")
-            else execute(id, cmd, action, frame)
-        }
+        if (pending || (recording && !liveRequested)) { ack(id,false,"user_busy"); return }
+        update("Executing: " + line.take(120))
+        execute(id, cmd, action, frame)
     }
     private fun execute(id: String, wire: JSONObject, a: Action, f: Snapshot) {
         val root = foreground()
-        if (root == null || secure(root) || now()-f.time > 25) { ack(id,false,"stale_target"); return }
+        if (root == null || root.packageName?.toString() != f.pkg || secure(root) || now()-f.time > 25) { ack(id,false,"stale_target"); return }
         val latest = frames.values.lastOrNull()
-        if (latest == null || latest.realW != f.realW || latest.realH != f.realH) { ack(id,false,"stale_target"); return }
+        if (latest == null || latest.pkg != f.pkg || latest.realW != f.realW || latest.realH != f.realH) { ack(id,false,"stale_target"); return }
+        target = f.pkg
+        if (a.verb == "open") {
+            val pkg = a.text.orEmpty()
+            if (pkg !in allowedApps) { ack(id,false,"off_target_app"); return }
+            val intent = packageManager.getLaunchIntentForPackage(pkg)
+            if (intent == null) { ack(id,false,"open_not_found"); return }
+            try { startActivity(intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)) }
+            catch (_: Exception) { ack(id,false,"open_not_found"); return }
+            val gen = epoch; val deadline = now() + 6
+            fun poll() {
+                if (!active || gen != epoch) return
+                if (foreground()?.packageName?.toString() == pkg) {
+                    target = pkg
+                    ack(id,true,openedApp=pkg)
+                } else if (now() < deadline) main.postDelayed({ poll() },150)
+                else ack(id,false,"off_target_app")
+            }
+            poll(); return
+        }
         if (a.element != null) {
             val e = wire.optJSONObject("element")
             val ref = f.refs[a.element]
@@ -332,7 +426,7 @@ class FreefallService : AccessibilityService() {
                 ack(id,false,"stale_target"); return
             }
             val ok = when (a.verb) {
-                "press" -> node.performAction(AccessibilityNodeInfo.ACTION_CLICK)
+                "press" -> node.performAction(if (node.isEditable) AccessibilityNodeInfo.ACTION_FOCUS else AccessibilityNodeInfo.ACTION_CLICK)
                 "focus" -> node.performAction(AccessibilityNodeInfo.ACTION_FOCUS)
                 "type" -> setText(node,a.text.orEmpty())
                 else -> false
@@ -345,8 +439,9 @@ class FreefallService : AccessibilityService() {
             ack(id,ok,if(ok) null else "ax_focus_failed"); return
         }
         if (a.verb == "press") {
-            // A global Home action would leave the bound target; refuse.
-            ack(id,false,"unsupported_android_key"); return
+            // Back stays user-visible; capture pauses immediately if it leaves approved apps.
+            val ok = a.text == "escape" && performGlobalAction(GLOBAL_ACTION_BACK)
+            ack(id,ok,if (ok) null else "unsupported_android_key"); return
         }
 
         fun point(x: Int,y: Int): Pair<Float,Float>? {
@@ -387,6 +482,72 @@ class FreefallService : AccessibilityService() {
             override fun onCancelled(gestureDescription: GestureDescription?) { if (gen==epoch) ack(id,false,"gesture_cancelled") }
         },main)
         if (!accepted) ack(id,false,"gesture_refused")
+    }
+    private fun beginVoice() {
+        if (!active || !voiceEnabled || !MicService.ready || !sentTask || recording ||
+            audioWorker?.isAlive == true || pending || (liveRequested && !liveReady) || foreground() == null) return
+        val gen = epoch
+        val minBuffer = AudioRecord.getMinBufferSize(24000, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT)
+        if (minBuffer <= 0) { update("24kHz microphone unavailable"); return }
+        val rec = try { AudioRecord(MediaRecorder.AudioSource.MIC,24000,AudioFormat.CHANNEL_IN_MONO,
+            AudioFormat.ENCODING_PCM_16BIT,maxOf(minBuffer,4800)) } catch (_: Exception) { update("Microphone unavailable"); return }
+        if (rec.state != AudioRecord.STATE_INITIALIZED) { rec.release(); update("Microphone unavailable"); return }
+        try { rec.startRecording() } catch (_: Exception) { rec.release(); update("Microphone unavailable"); return }
+        recorder = rec; recording = true; update("Listening")
+        audioWorker = Thread {
+            val buf = ByteArray(2400); val until = SystemClock.elapsedRealtime()+30_000
+            try {
+                while (active && gen == epoch && recording && SystemClock.elapsedRealtime() < until) {
+                    val n = rec.read(buf,0,buf.size)
+                    if (n <= 0) break
+                    if (!active || gen != epoch || !recording) break
+                    val ws = socket ?: break
+                    if (ws.queueSize() > 1_000_000 || !ws.send(Wire.media(2,now(),audioSequence.incrementAndGet(),
+                            buf.copyOf(n-n%2)).toByteString())) break
+                }
+            } finally {
+                try { rec.stop() } catch (_: Exception) {}
+                rec.release()
+                main.post {
+                    if (gen == epoch && active) {
+                        recording = false; recorder = null
+                        if (!liveRequested) send("input.audio.end", json())
+                        else if (liveReady) {
+                            // VAD providers need trailing silence to close the utterance.
+                            socket?.send(Wire.media(2,now(),audioSequence.incrementAndGet(),ByteArray(48000)).toByteString())
+                        }
+                        update("Thinking")
+                    }
+                }
+            }
+        }.apply { start() }
+    }
+    private fun endVoice() {
+        recording = false
+        try { recorder?.stop() } catch (_: Exception) {}
+    }
+    private fun playVoice(bytes: ByteString, gen: Int) {
+        if (bytes.size < 15 || bytes.size > 96000) return
+        val b = ByteBuffer.wrap(bytes.toByteArray()).order(ByteOrder.BIG_ENDIAN)
+        if (b.get().toInt() != 3) return
+        b.double; b.int
+        val data = ByteArray(b.remaining()); b.get(data)
+        if (data.size % 2 != 0) return
+        if (queuedAudio.addAndGet(data.size) > 240000) { queuedAudio.addAndGet(-data.size); return }
+        try { playback.execute {
+            try {
+                if (!active || gen != epoch) return@execute
+                val track = player ?: AudioTrack.Builder().setAudioAttributes(AudioAttributes.Builder()
+                    .setUsage(AudioAttributes.USAGE_ASSISTANT).setContentType(AudioAttributes.CONTENT_TYPE_SPEECH).build())
+                    .setAudioFormat(AudioFormat.Builder().setSampleRate(24000).setChannelMask(AudioFormat.CHANNEL_OUT_MONO)
+                        .setEncoding(AudioFormat.ENCODING_PCM_16BIT).build())
+                    .setBufferSizeInBytes(maxOf(4800,AudioTrack.getMinBufferSize(24000,AudioFormat.CHANNEL_OUT_MONO,
+                        AudioFormat.ENCODING_PCM_16BIT))).setTransferMode(AudioTrack.MODE_STREAM).build().also {
+                        player = it; it.play()
+                    }
+                track.write(data,0,data.size)
+            } catch (_: Exception) {} finally { queuedAudio.addAndGet(-data.size) }
+        } } catch (_: Exception) { queuedAudio.addAndGet(-data.size) }
     }
     private fun setText(node: AccessibilityNodeInfo, text: String): Boolean =
         node.isEditable && node.isEnabled && !node.isPassword &&

@@ -36,7 +36,7 @@ object Lines {
         val s = line.trim()
         val verb = s.substringBefore(' ')
         val tail = s.substringAfter(' ', "").trim()
-        if (verb in setOf("say", "done", "note")) return unquote(tail)?.let { Action(verb, text = it) }
+        if (verb in setOf("say", "done", "note", "open")) return unquote(tail)?.let { Action(verb, text = it) }
         if (verb == "type") {
             if (tail.startsWith("#")) {
                 val n = tail.substringBefore(' ').drop(1).toIntOrNull() ?: return null

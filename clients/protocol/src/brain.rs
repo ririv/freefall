@@ -20,6 +20,7 @@ pub enum Platform {
     Macos,
     Windows,
     Linux,
+    Android,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
@@ -65,6 +66,8 @@ pub struct SessionCreate {
     pub platform: Option<Platform>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub app_notes: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub android_apps: Option<Vec<String>>,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]

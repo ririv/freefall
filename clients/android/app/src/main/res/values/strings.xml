@@ -1,3 +1,3 @@
 <resources>
-    <string name="service_description">Freefall shares the selected foreground app screen and non-password UI elements with your local Brain only during an explicitly started session. Each real action needs your approval. Stop ends sharing immediately.</string>
+    <string name="service_description">Freefall shares the selected foreground apps screen and non-password UI elements with your configured Brain only during an explicitly started session. Ordinary actions run automatically after session consent. Risky actions may need confirmation. Stop ends sharing immediately.</string>
 </resources>

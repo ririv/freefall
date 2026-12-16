@@ -2,9 +2,9 @@ name: Android client
 on:
   push:
     branches: [android-client]
-    paths: ["clients/android/**", ".github/workflows/android-client.yml"]
+    paths: ["clients/android/**", "src/freefall/**", "protocol/**", "tests/test_android_remote.py", ".github/workflows/android-client.yml"]
   pull_request:
-    paths: ["clients/android/**", ".github/workflows/android-client.yml"]
+    paths: ["clients/android/**", "src/freefall/**", "protocol/**", "tests/test_android_remote.py", ".github/workflows/android-client.yml"]
   workflow_dispatch:
 permissions:
   contents: read
@@ -32,3 +32,13 @@ jobs:
         with:
           name: freefall-android-debug
           path: clients/android/app/build/outputs/apk/debug/app-debug.apk
+
+  brain:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python -m pip install -e . pytest
+      - run: python -m pytest -q tests/test_android_remote.py tests/test_platform.py tests/test_protocol_spec.py

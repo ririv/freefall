@@ -13,9 +13,20 @@ class WireTest {
         assertEquals(7, out.int)
         assertEquals(8, out.get().toInt())
     }
+    @Test fun remoteEndpoints() {
+        val token = "a".repeat(32)
+        assertNull(Endpoint.validate("wss://example.org/v1/session", token))
+        assertNull(Endpoint.validate("ws://127.0.0.1:8765/v1/session", ""))
+        assertNotNull(Endpoint.validate("ws://example.org/v1/session", token))
+        assertNotNull(Endpoint.validate("wss://example.org/v1/session", ""))
+        assertNotNull(Endpoint.validate("wss://example.org/v1/session?token=secret", token))
+        assertNotNull(Endpoint.validate("wss://user@example.org/v1/session", token))
+        assertNotNull(Endpoint.validate("wss://example.org/v1/session", "a".repeat(31)))
+    }
     @Test fun strictParser() {
         assertEquals(Action("click", listOf(12, 30)), Lines.parse("click 12 30 left"))
         assertEquals(Action("type", text = "こんにちは", element = 2), Lines.parse("type #2 \"こんにちは\""))
+        assertEquals(Action("open", text="com.android.chrome"), Lines.parse("open \"com.android.chrome\""))
         assertNull(Lines.parse("click 1 2 right"))
         assertNull(Lines.parse("press cmd+q"))
         assertNull(Lines.parse("wait 10001"))
