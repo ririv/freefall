@@ -74,7 +74,7 @@ def test_session_create_reads_the_platform(monkeypatch):
         asyncio.run(create(platform="beos"))
     with pytest.raises(ValueError):
         asyncio.run(create(platform=["windows"]))
-    assert PLATFORMS == ("macos", "windows", "linux")
+    assert PLATFORMS == ("macos", "windows", "linux", "android")
 
 
 def test_gate_uses_the_clients_platform_not_the_brains(monkeypatch):
@@ -142,3 +142,10 @@ def test_a_windows_session_plans_ctrl_end_to_end(monkeypatch):
 
     lines = asyncio.run(run())
     assert lines == ["press control+="], lines
+
+
+def test_android_prompt_uses_touch():
+    p = system_prompt(platform="android", draw=False, elements=True)
+    assert "Android" in p and "click X Y" in p and "press #N" in p
+    assert "desktop keyboard shortcuts" in p
+    assert "ctrl+l" not in p

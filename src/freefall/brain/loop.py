@@ -171,6 +171,7 @@ class BrainConfig:
 # `control`. control+space is left out on purpose: in an editor it is the
 # app's own completion shortcut.
 GLOBAL_COMBOS = {
+    "android": [],  # no desktop keyboard shortcuts on a touch client
     "macos": [{"cmd", "space"}, {"cmd", "option", "space"}, {"cmd", "tab"}, {"cmd", "shift", "tab"}],
     "windows": [
         {"cmd"},
