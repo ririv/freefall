@@ -135,3 +135,31 @@ for protected surfaces. Projection stops on display resize, revocation
 or a protected screen; no automatic permission bypass or background restart.
 Actual device frame rate, supported devices and direct API end-to-end behavior
 need device tests.
+
+## Independent decision model (v0.4)
+
+In direct API mode select **Decisions API** (native /decisions, e.g. gpt-6-luna)
+or **Compatible JSON API** (/chat/completions, a fast visual model). Local
+rules remain available without a second API. Enter the decision model's
+HTTPS base URL, key and model ID; leaving URL/key blank reuses the planner
+credentials only for the exact same base URL. A different endpoint requires
+its own key. Keys are never persisted.
+
+The Android Brain starts a completion predicate and the next planner
+request concurrently on the same observation. Before acting on a
+mutating command, it asks for a risk score while any completion check is
+still pending. A changed observation while a round is pending can trigger
+a stale-plan predicate; affirmative answers cancel that round and re-plan.
+A strong completion decision after execution can end the task early.
+An explicit planner completion is checked against the decision model;
+malformed/unavailable risk scores require review, and model decisions
+never override device scope, secure-window, stale-element, or local risk
+checks. Spoken requests can use an addressed-to-agent predicate after
+transcription. No per-frame model call: a stale-plan check is capped to one
+per planning round.
+
+This is a Kotlin Android implementation, not a Rust or Kotlin
+Multiplatform port. The transport-neutral DecisionQuestion/DecisionPolicy
+contract is deliberately separate from Android services. The Python
+Brain, protocol, and desktop clients remain unchanged. Direct Realtime
+audio/video and Android-native MCP are not part of this update.

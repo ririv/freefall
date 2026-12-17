@@ -41,6 +41,16 @@ class MainActivity : Activity() {
         val apiBase = field("Model Base URL (https://.../v1)").apply { setSingleLine(); setText(getPreferences(0).getString("apiBase","")) }
         val apiKey = field("Model API key",true).apply { setSingleLine() }
         val model = field("Vision model ID").apply { setSingleLine(); setText(getPreferences(0).getString("model","")) }
+        label("Decision model (optional)")
+        val deciderMode = Spinner(this).apply {
+            adapter = ArrayAdapter(this@MainActivity,android.R.layout.simple_spinner_dropdown_item,
+                listOf("Local rules","Decisions API","Compatible JSON API"))
+            setSelection(getPreferences(0).getInt("deciderMode",0).coerceIn(0,2))
+        }
+        panel.addView(deciderMode)
+        val deciderBase = field("Decider Base URL (blank = same as planner)").apply { setSingleLine(); setText(getPreferences(0).getString("deciderBase","")) }
+        val deciderKey = field("Decider API key (blank = reuse only same endpoint)",true).apply { setSingleLine() }
+        val deciderModel = field("Decider model ID").apply { setSingleLine(); setText(getPreferences(0).getString("deciderModel","gpt-6-luna")) }
         val stt = field("Transcription model ID").apply { setSingleLine(); setText(getPreferences(0).getString("stt","whisper-1")) }
         val speak = CheckBox(this).apply { text = "Speak replies using Android TTS"; isChecked = true }
         panel.addView(speak)
@@ -60,9 +70,16 @@ class MainActivity : Activity() {
         panel.addView(live)
         fun updateMode() {
             val enabled = direct.isChecked
-            listOf(apiBase,apiKey,model,stt,speak).forEach { it.visibility = if (enabled) android.view.View.VISIBLE else android.view.View.GONE }
+            listOf(apiBase,apiKey,model,stt,speak,deciderMode).forEach { it.visibility = if (enabled) android.view.View.VISIBLE else android.view.View.GONE }
             listOf(endpoint,token,live).forEach { it.visibility = if (enabled) android.view.View.GONE else android.view.View.VISIBLE }
+            listOf(deciderBase,deciderKey,deciderModel).forEach {
+                it.visibility = if (enabled && deciderMode.selectedItemPosition > 0) android.view.View.VISIBLE else android.view.View.GONE
+            }
             if (enabled) live.isChecked = false
+        }
+        deciderMode.onItemSelectedListener = object : android.widget.AdapterView.OnItemSelectedListener {
+            override fun onItemSelected(parent: android.widget.AdapterView<*>?, view: android.view.View?, position: Int, id: Long) = updateMode()
+            override fun onNothingSelected(parent: android.widget.AdapterView<*>?) = updateMode()
         }
         direct.setOnCheckedChangeListener { _, _ -> updateMode() }
         updateMode()
@@ -78,8 +95,15 @@ class MainActivity : Activity() {
             val request = task.text.toString().trim()
             val url = endpoint.text.toString().trim()
             val secret = token.text.toString().trim()
-            val config = if (direct.isChecked) DirectConfig(apiBase.text.toString().trim(),
-                apiKey.text.toString().trim(),model.text.toString().trim(),stt.text.toString().trim(),speak.isChecked) else null
+            val mainBase = apiBase.text.toString().trim().trimEnd('/')
+            val mainKey = apiKey.text.toString().trim()
+            val db = deciderBase.text.toString().trim().trimEnd('/').ifBlank { mainBase }
+            val dk = deciderKey.text.toString().trim().ifBlank { if (db == mainBase) mainKey else "" }
+            val dc = if (direct.isChecked && deciderMode.selectedItemPosition > 0)
+                DeciderConfig(if (deciderMode.selectedItemPosition == 1) "decisions" else "structured",
+                    db,dk,deciderModel.text.toString().trim()) else null
+            val config = if (direct.isChecked) DirectConfig(mainBase,
+                mainKey,model.text.toString().trim(),stt.text.toString().trim(),speak.isChecked,dc) else null
             val error = if (config != null) config.validation() ?: if (voice.isChecked && config.sttModel.isBlank()) "Enter a transcription model" else null
                 else Endpoint.validate(url, secret)
             if (error != null) { Toast.makeText(this,error,Toast.LENGTH_LONG).show(); return@button }
@@ -98,6 +122,7 @@ class MainActivity : Activity() {
             val host = java.net.URI(config?.base ?: url).host
             AlertDialog.Builder(this).setTitle("Start Freefall session?")
                 .setMessage("Screen and selected app elements will be sent to $host (and its configured model provider in remote Brain mode). Apps: ${pkgs.joinToString()}. " +
+                    (if (dc != null) "The decision model at ${java.net.URI(dc.base).host} also receives screen/context and spoken transcripts. " else "") +
                     (if (voice.isChecked) "Audio is sent while holding Talk. " else "") +
                     (if (drive.isChecked) "Ordinary actions run automatically; the Brain can ask for risky actions. " else "Dry run: no device input. ") +
                     "Full-display capture may include notifications and system overlays. Stop is always visible. Avoid sensitive screens.")
@@ -105,9 +130,11 @@ class MainActivity : Activity() {
                 .setPositiveButton("Start") { _, _ ->
                     getPreferences(0).edit().putString("endpoint",url).putString("apps",pkgs.joinToString(", ")).apply()
                     // Token is never persisted. Keep it only in the WebSocket request.
-                    token.text.clear(); apiKey.text.clear()
+                    token.text.clear(); apiKey.text.clear(); deciderKey.text.clear()
                     if (config != null) getPreferences(0).edit().putString("apiBase",config.base)
-                        .putString("model",config.model).putString("stt",config.sttModel).apply()
+                        .putString("model",config.model).putString("stt",config.sttModel)
+                        .putInt("deciderMode",deciderMode.selectedItemPosition).putString("deciderBase",deciderBase.text.toString().trim())
+                        .putString("deciderModel",deciderModel.text.toString().trim()).apply()
                     val useProjection = projection.isChecked
                     val useVoice = voice.isChecked
                     val useLive = live.isChecked
