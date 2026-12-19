@@ -29,10 +29,18 @@ jobs:
           rustup update stable
           rustup default stable
           rustup target add aarch64-linux-android x86_64-linux-android
-          if [ ! -d "$ANDROID_HOME/ndk/27.2.12479018" ]; then
-            sdkmanager --install "ndk;27.2.12479018"
+          ndk="$ANDROID_HOME/ndk/27.2.12479018"
+          if [ ! -d "$ndk" ]; then
+            ndk="$(find "$ANDROID_HOME/ndk" -mindepth 1 -maxdepth 1 -type d 2>/dev/null | sort -V | tail -1 || true)"
           fi
-          echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/27.2.12479018" >> "$GITHUB_ENV"
+          if [ ! -d "$ndk" ]; then
+            manager="$(find "$ANDROID_HOME" -type f -name sdkmanager -print -quit)"
+            test -n "$manager"
+            "$manager" --install "ndk;27.2.12479018"
+            ndk="$ANDROID_HOME/ndk/27.2.12479018"
+          fi
+          test -d "$ndk/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          echo "ANDROID_NDK_HOME=$ndk" >> "$GITHUB_ENV"
       - name: Test shared Rust core and JNI adapter
         run: cargo test --locked --manifest-path ../Cargo.toml -p freefall-client-core -p freefall-android-core
       - uses: gradle/actions/setup-gradle@v4
