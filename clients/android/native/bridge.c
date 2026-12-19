@@ -36,3 +36,34 @@ JNIEXPORT jbyteArray JNICALL Java_run_freefall_android_NativeCore_media(
     free(out);
     return result;
 }
+
+extern uint8_t *ff_brain_json(const uint8_t *, size_t, size_t *);
+extern uint8_t *ff_brain_wav(const uint8_t *, size_t, size_t *);
+extern void ff_brain_free(uint8_t *, size_t);
+typedef uint8_t *(*BrainCall)(const uint8_t *, size_t, size_t *);
+
+static jbyteArray brain_call(JNIEnv *env,jbyteArray input,BrainCall call) {
+    if (!input) return NULL;
+    jsize n=(*env)->GetArrayLength(env,input);
+    if (n>20*1024*1024) return NULL;
+    jbyte *data=n?(*env)->GetByteArrayElements(env,input,NULL):NULL;
+    if(n&&!data)return NULL;
+    size_t size=0;
+    uint8_t *out=call((const uint8_t *)data,(size_t)n,&size);
+    if(data)(*env)->ReleaseByteArrayElements(env,input,data,JNI_ABORT);
+    jbyteArray ret=NULL;
+    if(out&&size<=20*1024*1024){
+        ret=(*env)->NewByteArray(env,(jsize)size);
+        if(ret)(*env)->SetByteArrayRegion(env,ret,0,(jsize)size,(const jbyte *)out);
+    }
+    if(out)ff_brain_free(out,size);
+    return ret;
+}
+JNIEXPORT jbyteArray JNICALL Java_run_freefall_android_NativeCore_brain(
+    JNIEnv *env,jobject self,jbyteArray input){
+    (void)self;return brain_call(env,input,ff_brain_json);
+}
+JNIEXPORT jbyteArray JNICALL Java_run_freefall_android_NativeCore_wav(
+    JNIEnv *env,jobject self,jbyteArray input){
+    (void)self;return brain_call(env,input,ff_brain_wav);
+}

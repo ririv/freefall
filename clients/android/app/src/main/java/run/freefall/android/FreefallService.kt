@@ -44,23 +44,15 @@ class FreefallService : AccessibilityService() {
     private var direct: DirectBrain? = null
     private var directBusy = false
     private var directTask = ""
-    private var directTurns = 0
-    private var directExecuted = 0
+    private var rustTask: RustTask? = null
+    private var directFrameSeq = 0
     private var directAfter = 0
-    private val directHistory = ArrayList<String>()
     private var directId: String? = null
-    private var directLine = ""
     private var round: DirectRound? = null
     private class DirectRound(val frame: Snapshot, val jpeg: ByteArray, val table: JSONArray,
-                              val remote: Boolean, val canEarlyDone: Boolean) {
-        var step: PlanStep? = null
-        var doneReady = !remote
-        var done: Double? = null
-        var riskReady = !remote
-        var riskRequired = false
-        var risk: Double? = null
-        var replanPending = false
-        var replanChecked = false
+                              val remote: Boolean) {
+        var step: PlanStep? = null // only for stale-screen evidence
+        var replanChecked = false // avoid repeated host JNI calls for the same observation
     }
     private var tts: TextToSpeech? = null
     private var ttsReady = false
@@ -133,11 +125,13 @@ class FreefallService : AccessibilityService() {
         active = true; entered = false; seq = 0; sentTask = false; captureBusy = false
         frames.clear(); seen.clear()
         lastPublished = 0.0; lastTable = ""; lastGrid = null; lastUiEvent = started; fastUntil = started + 2000
-        directTask = request; directTurns = 0; directExecuted = 0; directAfter = 0; directHistory.clear()
+        directTask = if (config != null) request else ""; directAfter = 0; rustTask = null
         directBusy = false; directId = null; round = null; ttsReady = false
         try { showOverlay() } catch (_: Exception) { stopSession(); return }
         if (config != null) {
             direct = DirectBrain(config,http.newBuilder().readTimeout(22,TimeUnit.SECONDS).callTimeout(30,TimeUnit.SECONDS).build())
+            rustTask = try { RustTask(request, config.decider != null,drive,0) }
+            catch (_: Exception) { fail("Rust Brain initialization failed"); return }
             session = "direct"
             if (config.speak) {
                 tts = TextToSpeech(this) { result ->
@@ -228,7 +222,7 @@ class FreefallService : AccessibilityService() {
         if (active && notify) send("computer.input.nack", json("scope" to "escape", "cmd_ids" to array(), "released" to array()))
         active = false; epoch++; pending = false; captureBusy = false
         useProjection = false; stopService(Intent(this,ProjectionService::class.java))
-        direct?.close(); direct = null; directBusy = false; directId = null; round = null; directTask = ""; directHistory.clear()
+        direct?.close(); direct = null; directBusy = false; directId = null; round = null; directTask = ""; rustTask = null
         tts?.stop(); tts?.shutdown(); tts = null; ttsReady = false
         endVoice(); recorder = null
         stopService(Intent(this, MicService::class.java))
@@ -478,46 +472,52 @@ class FreefallService : AccessibilityService() {
         main.postDelayed({ answer(false) }, timeout * 1000)
     }
     private fun decisionContext(task: String, frame: Snapshot, table: JSONArray, detail: String = "") =
-        json("task" to task,"app" to frame.pkg,"width" to frame.width,"height" to frame.height,
-            "elements" to table,"recent_results" to JSONArray(directHistory.takeLast(8)),"detail" to detail).toString()
+        RustBrain.call("op" to "decision_context","task" to task,"app" to frame.pkg,
+            "width" to frame.width,"height" to frame.height,"elements" to table,
+            "history" to JSONArray(rustTask?.history.orEmpty()),"detail" to detail) as String
+
+    private fun taskEvent(kind: String,vararg fields: Pair<String, Any?>): JSONObject? =
+        try { requireNotNull(rustTask).event(kind,*fields) }
+        catch (_: Exception) { finishDirect("Rust Brain task state error"); null }
 
     private fun isCurrent(r: DirectRound, gen: Int) = active && gen == epoch && round === r
 
     private fun directPlan(frame: Snapshot, jpeg: ByteArray, table: JSONArray) {
         val brain = direct ?: return
-        if (++directTurns > 24) { finishDirect("Step limit reached"); return }
+        val begin = taskEvent("begin","seq" to frame.seq) ?: return
+        if (begin.getString("effect") == "finish") { finishDirect(begin.optString("reason")); return }
         directBusy = true
         val gen = epoch
-        val r = DirectRound(frame,jpeg,table,brain.hasDecider,drive && directExecuted > 0)
+        val r = DirectRound(frame,jpeg,table,brain.hasDecider)
         round = r
-        update("Planning · step $directTurns")
-        // Speculative completion check and planning share the same observation.
-        // No command executes until the relevant decisions have returned.
-        if (r.remote) brain.decide(DecisionQuestion.DONE,decisionContext(directTask,frame,table),jpeg) { result ->
+        update("Planning · step ${begin.getInt("turn")}")
+        // Rust decides which model effects to start. The host only transports
+        // concurrent requests and returns their results to the serialized reducer.
+        if (begin.getBoolean("check_done")) brain.decide(DecisionQuestion.DONE,decisionContext(directTask,frame,table),jpeg) { result ->
             main.post {
                 if (!isCurrent(r,gen)) return@post
-                r.done = result.getOrNull(); r.doneReady = true
+                taskEvent("done","seq" to frame.seq,"value" to result.getOrNull()) ?: return@post
                 maybeDispatch(r,gen)
             }
         }
-        brain.plan(directTask,allowedApps,frame.pkg,frame.width,frame.height,jpeg,table,directHistory.takeLast(8)) { result ->
+        brain.plan(directTask,allowedApps,frame.pkg,frame.width,frame.height,jpeg,table,rustTask?.history.orEmpty()) { result ->
             main.post {
                 if (!isCurrent(r,gen)) return@post
                 val step = result.getOrElse { finishDirect(it.message ?: "Model error"); return@post }
-                val action = Lines.parse(step.line) ?: run { finishDirect("Invalid model command"); return@post }
+                if (Lines.parse(step.line) == null) { finishDirect("Invalid model command"); return@post }
                 r.step = step
-                val mutation = action.verb in setOf("click","double","drag","press","type","open")
-                r.riskRequired = r.remote && drive && mutation
-                if (r.riskRequired) {
+                val next = taskEvent("plan","seq" to frame.seq,
+                    "step" to json("line" to step.line,"risky" to step.risky)) ?: return@post
+                if (next.getString("effect") == "check_risk") {
                     brain.decide(DecisionQuestion.RISK,decisionContext(directTask,frame,table,
                         "Proposed action: "+step.line),jpeg) { decision ->
                         main.post {
                             if (!isCurrent(r,gen)) return@post
-                            r.risk = decision.getOrNull(); r.riskReady = true
+                            taskEvent("risk","seq" to frame.seq,"value" to decision.getOrNull()) ?: return@post
                             maybeDispatch(r,gen)
                         }
                     }
-                } else r.riskReady = true
+                }
                 maybeDispatch(r,gen)
             }
         }
@@ -529,49 +529,53 @@ class FreefallService : AccessibilityService() {
         if (!r.remote || r.replanChecked || pending || frame.seq <= r.frame.seq) return
         if (frame.pkg == r.frame.pkg && frame.refs == r.frame.refs &&
             !FrameGate.changed(r.frame.grid,frame.grid)) return
-        r.replanChecked = true; r.replanPending = true
+        val effect = taskEvent("changed","seq" to r.frame.seq) ?: return
+        if (effect.getString("effect") != "check_replan") return
+        r.replanChecked = true
         val gen = epoch
         brain.decide(DecisionQuestion.REPLAN,decisionContext(directTask,frame,table,
             "Original app: ${r.frame.pkg}; pending plan: ${r.step?.line ?: "being generated"}"),jpeg) { result ->
             main.post {
                 if (!isCurrent(r,gen)) return@post
-                r.replanPending = false
-                if (DecisionPolicy.replan(result.getOrNull())) restartDirect("Screen changed; re-plan from fresh observation")
+                val next = taskEvent("replan","seq" to r.frame.seq,"value" to result.getOrNull()) ?: return@post
+                if (next.getString("effect") == "retry") restartDirect(next.getString("reason"))
                 else maybeDispatch(r,gen)
             }
         }
     }
 
     private fun restartDirect(reason: String) {
+        taskEvent("restart","seq" to seq,"reason" to reason) ?: return
         round = null; directId = null; directBusy = false; directAfter = seq
-        direct?.cancelPending(); directHistory.add(reason); update(reason)
+        direct?.cancelPending(); update(reason)
     }
 
     private fun maybeDispatch(r: DirectRound, gen: Int) {
-        if (!isCurrent(r,gen) || !r.doneReady || r.replanPending) return
+        if (!isCurrent(r,gen)) return
         val current = foreground()
         if (current == null || secure(current)) { finishDirect("Screen outside approved scope"); return }
         if (current.packageName?.toString() != r.frame.pkg) { restartDirect("Foreground changed; re-plan"); return }
-        if (r.canEarlyDone && DecisionPolicy.earlyDone(r.done)) {
-            finishDirect(r.step?.takeIf { Lines.parse(it.line)?.verb == "done" }?.let { Lines.parse(it.line)?.text }
-                ?: "Task completed · decision model verified"); return
-        }
-        val step = r.step ?: return
-        if (!r.riskReady) return
-        val action = Lines.parse(step.line) ?: run { finishDirect("Invalid model command"); return }
-        if (action.verb == "done") {
-            if (r.remote && drive && r.done != null && !DecisionPolicy.verifiedDone(r.done)) {
-                restartDirect("Decision model could not verify completion; inspect and try again"); return
+        val next = taskEvent("poll","seq" to r.frame.seq) ?: return
+        when (next.getString("effect")) {
+            "wait" -> return
+            "retry" -> { restartDirect(next.getString("reason")); return }
+            "finish" -> {
+                val parsed = next.optJSONObject("step")?.optString("line")?.let { Lines.parse(it) }
+                val answer = parsed?.takeIf { it.verb == "done" }?.text
+                    ?: next.optString("reason","Task completed")
+                finishDirect(if (next.optBoolean("unverified")) "$answer (completion not independently verified)" else answer)
+                return
             }
-            val answer = action.text.orEmpty()
-            finishDirect(if (r.remote && drive && r.done == null) "$answer (completion not independently verified)" else answer)
-            return
+            "execute" -> Unit
+            else -> { finishDirect("Unexpected Rust Brain effect"); return }
         }
-        // A round can dispatch at most once; late callbacks cannot inject a second command.
+        val stepJson = next.getJSONObject("step")
+        val step = PlanStep(stepJson.getString("line"),stepJson.getBoolean("risky"))
+        val action = Lines.parse(step.line) ?: run { finishDirect("Invalid model command"); return }
         round = null
         val frame = r.frame
-        val id = "direct-${frame.seq}-$directTurns"
-        directId = id; directLine = step.line
+        val id = "direct-${frame.seq}-${rustTask?.turns}"
+        directId = id; directFrameSeq = frame.seq
         val cmd = json("cmd_id" to id,"mode" to if (drive) "drive" else "dry-run",
             "line" to step.line,"frame_seq" to frame.seq)
         action.element?.let { cmd.put("element",json("table" to "t${frame.seq}","n" to it)) }
@@ -582,8 +586,7 @@ class FreefallService : AccessibilityService() {
         val sensitive = RiskWords.matches(action.text.orEmpty()+" "+hit?.title.orEmpty()) ||
             (action.verb in setOf("click","double") && hit == null &&
                 RiskWords.matches(frame.refs.values.joinToString(" ") { it.title }))
-        val ask = r.riskRequired && DecisionPolicy.askRisk(r.risk)
-        if (drive && (step.risky || sensitive || ask)) {
+        if (drive && (next.getBoolean("confirm") || sensitive)) {
             approve("Confirm consequential or unverified action: "+step.line) { yes ->
                 if (yes) handle(cmd) else finishDirect("Action declined")
             }
@@ -592,6 +595,7 @@ class FreefallService : AccessibilityService() {
 
     private fun finishDirect(message: String) {
         round = null; direct?.cancelPending()
+        runCatching { rustTask?.event("finish") }; rustTask = null
         directTask = ""; directBusy = false; directId = null
         update(message)
         if (ttsReady) tts?.speak(message.take(1000),TextToSpeech.QUEUE_FLUSH,null,"result-$epoch")
@@ -604,8 +608,7 @@ class FreefallService : AccessibilityService() {
         fastUntil = SystemClock.elapsedRealtime()+2000
         if (direct != null && id == directId) {
             directId = null; directBusy = false; directAfter = seq
-            if (ok && drive) directExecuted++
-            directHistory.add(directLine.take(500)+" -> "+(if (ok) "OK" else (error ?: "failed")))
+            taskEvent("ack","seq" to directFrameSeq,"ok" to ok,"error" to error,"after" to seq) ?: return
             // Let UI transition settle; next model request observes a newer frame.
             directBusy = true
             val gen = epoch
@@ -805,7 +808,9 @@ class FreefallService : AccessibilityService() {
                                 val text = result.getOrElse { update(it.message ?: "Transcription failed"); return@transcript }
                                 if (text.isBlank()) { update("No speech recognized"); return@transcript }
                                 fun acceptSpeech() {
-                                    directTask = text; directTurns = 0; directExecuted = 0; directHistory.clear(); directAfter = seq
+                                    directTask = text; directAfter = seq
+                                    rustTask = try { RustTask(text,localBrain.hasDecider,drive,seq) }
+                                    catch (_: Exception) { finishDirect("Rust Brain initialization failed"); return }
                                     update("Planning spoken task")
                                 }
                                 if (!localBrain.hasDecider) acceptSpeech()

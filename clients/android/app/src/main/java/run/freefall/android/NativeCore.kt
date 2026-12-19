@@ -8,5 +8,7 @@ internal object NativeCore {
         else System.loadLibrary("freefall_android")
     }
     external fun accepts(input: ByteArray): Boolean
+    external fun brain(input: ByteArray): ByteArray?
+    external fun wav(input: ByteArray): ByteArray?
     external fun media(kind: Int, ts: Double, seq: Int, payload: ByteArray): ByteArray?
 }

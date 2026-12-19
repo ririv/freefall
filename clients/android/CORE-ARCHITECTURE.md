@@ -28,3 +28,17 @@ Android v0.5 reuses the upstream Rust workspace, not a separate Rust Brain.
 - CI builds host and Android native libraries, tests the Rust adapter and
   Kotlin JNI integration, and builds an APK. Physical device validation is
   still required.
+
+## Rust direct Brain runtime
+
+The runtime development branch adds `clients/brain/runtime` to the upstream
+workspace. Direct API mode uses a Rust task reducer for the task lifecycle,
+completion and risk checks, replanning, result history and one-action-at-a-time
+dispatch. Native Rust codecs produce provider requests and decode replies,
+normalize frame-local facts and encode PCM WAV. Kotlin supplies HTTPS and
+operating-system effects, including scope and freshness validation.
+
+The earlier diagram describes the v0.5 baseline. In direct mode the actual
+Brain now sits behind JNI, while model network I/O uses Android's TLS stack.
+Remote Python mode is optional. Full upstream Brain parity, Live and MCP
+transport have not yet been reached; see runtime README.

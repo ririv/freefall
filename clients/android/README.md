@@ -168,3 +168,14 @@ not a complete Rust Brain port or Kotlin Multiplatform port. The transport-neutr
 contract is deliberately separate from Android services. The Python
 Brain, protocol, and desktop clients remain unchanged. Direct Realtime
 audio/video and Android-native MCP are not part of this update.
+
+## Rust direct Brain development branch
+
+The direct-mode Brain's request/response codecs, task reducer, decision/risk
+policy, fact normalization, WAV encoding and result history now live in
+`clients/brain/runtime`. The app uses that crate via the existing JNI library.
+Kotlin supplies HTTPS transport, accessibility capture, input, microphone and
+TTS. No Python service is needed for direct API mode. Remote Python mode stays
+available as an optional compatibility mode. This migration is uncompiled in
+the current workspace and does not yet replace upstream Live, all providers or
+MCP transport. See `clients/brain/runtime/README.md` for current boundaries.
