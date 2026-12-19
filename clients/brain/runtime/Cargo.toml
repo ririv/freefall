@@ -12,3 +12,4 @@ freefall-client-core.workspace = true
 freefall-gate.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+tungstenite.workspace = true

@@ -493,6 +493,7 @@ dependencies = [
  "freefall-gate",
  "serde",
  "serde_json",
+ "tungstenite",
 ]
 
 [[package]]

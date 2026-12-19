@@ -42,3 +42,9 @@ The earlier diagram describes the v0.5 baseline. In direct mode the actual
 Brain now sits behind JNI, while model network I/O uses Android's TLS stack.
 Remote Python mode is optional. Full upstream Brain parity, Live and MCP
 transport have not yet been reached; see runtime README.
+
+The next rust-brain changes connect the MCP client lifecycle, SSE planner
+stream and Realtime push-to-talk to direct mode. The shared runtime also
+has a v1 WebSocket server entry point for other platform clients, with
+existing upstream protocol types, owner proof and safety checks. It is not
+the complete upstream always-on Live or persistent task service yet.

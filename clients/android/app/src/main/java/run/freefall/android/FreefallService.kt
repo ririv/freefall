@@ -77,8 +77,11 @@ class FreefallService : AccessibilityService() {
     @Volatile private var recording = false
     @Volatile private var recorder: AudioRecord? = null
     private var audioWorker: Thread? = null
+    private var liveInput: LiveSpeech? = null
+    private var liveOutput: LiveSpeech? = null
     private val audioSequence = AtomicInteger()
     private val playback = Executors.newSingleThreadExecutor()
+    private val playbackEpoch = java.util.concurrent.atomic.AtomicInteger()
     private val queuedAudio = AtomicInteger()
     @Volatile private var player: AudioTrack? = null
     private var lastAllowed = 0L
@@ -224,7 +227,7 @@ class FreefallService : AccessibilityService() {
         useProjection = false; stopService(Intent(this,ProjectionService::class.java))
         direct?.close(); direct = null; directBusy = false; directId = null; round = null; directTask = ""; rustTask = null
         tts?.stop(); tts?.shutdown(); tts = null; ttsReady = false
-        endVoice(); recorder = null
+        endVoice(); recorder = null; liveInput?.close(); liveInput = null; liveOutput?.close(); liveOutput = null
         stopService(Intent(this, MicService::class.java))
         player?.let { try { it.pause(); it.flush(); it.release() } catch (_: Exception) {} }
         player = null; liveReady = false; allowedApps = emptySet()
@@ -504,10 +507,10 @@ class FreefallService : AccessibilityService() {
             main.post {
                 if (!isCurrent(r,gen)) return@post
                 val step = result.getOrElse { finishDirect(it.message ?: "Model error"); return@post }
-                if (Lines.parse(step.line) == null) { finishDirect("Invalid model command"); return@post }
+                if (step.tool == null && Lines.parse(step.line) == null) { finishDirect("Invalid model command"); return@post }
                 r.step = step
                 val next = taskEvent("plan","seq" to frame.seq,
-                    "step" to json("line" to step.line,"risky" to step.risky)) ?: return@post
+                    "step" to json("line" to step.line,"risky" to step.risky,"tool" to step.tool)) ?: return@post
                 if (next.getString("effect") == "check_risk") {
                     brain.decide(DecisionQuestion.RISK,decisionContext(directTask,frame,table,
                         "Proposed action: "+step.line),jpeg) { decision ->
@@ -570,7 +573,8 @@ class FreefallService : AccessibilityService() {
             else -> { finishDirect("Unexpected Rust Brain effect"); return }
         }
         val stepJson = next.getJSONObject("step")
-        val step = PlanStep(stepJson.getString("line"),stepJson.getBoolean("risky"))
+        val step = PlanStep(stepJson.getString("line"),stepJson.getBoolean("risky"),stepJson.optJSONObject("tool"))
+        if (step.tool != null) { dispatchTool(r,gen,step); return }
         val action = Lines.parse(step.line) ?: run { finishDirect("Invalid model command"); return }
         round = null
         val frame = r.frame
@@ -593,22 +597,59 @@ class FreefallService : AccessibilityService() {
         } else handle(cmd)
     }
 
+    private fun dispatchTool(r: DirectRound,gen: Int,step: PlanStep) {
+        val brain = direct ?: return
+        val tool = step.tool ?: return
+        round = null
+        val id = "tool-${r.frame.seq}-${rustTask?.turns}"
+        directId = id; directFrameSeq = r.frame.seq
+        if (!drive) { ack(id,true,output="Dry run: tool not called"); return }
+        // External tool arguments are visible before approval; normal UI
+        // navigation remains automatic. Never call tools in Dry Run.
+        val summary = tool.getString("name")+" "+tool.getJSONObject("arguments").toString()
+        if (summary.length > 300) { ack(id,false,"Tool arguments exceed approval display limit"); return }
+        approve("MCP: "+summary) { yes ->
+            if (!yes) { finishDirect("Tool call declined"); return@approve }
+            if (!active || gen != epoch || foreground()?.let { !secure(it) } != true) {
+                finishDirect("MCP call canceled: screen outside scope"); return@approve
+            }
+            brain.callTool(tool) { result -> main.post {
+                if (!active || gen != epoch || directId != id) return@post
+                ack(id,result.isSuccess,if (result.isFailure) "MCP call failed" else null,
+                    output=result.getOrNull())
+            } }
+        }
+    }
+
     private fun finishDirect(message: String) {
         round = null; direct?.cancelPending()
         runCatching { rustTask?.event("finish") }; rustTask = null
         directTask = ""; directBusy = false; directId = null
         update(message)
-        if (ttsReady) tts?.speak(message.take(1000),TextToSpeech.QUEUE_FLUSH,null,"result-$epoch")
-        if (!voiceEnabled) {
-            val gen = epoch
-            main.postDelayed({ if (gen == epoch) stopSession(false) },if (ttsReady) 10000 else 3000)
+        val brain = direct
+        val gen = epoch
+        if (brain?.realtimeSpeak == true) {
+            liveOutput?.close()
+            val output = brain.liveSpeech()
+            liveOutput = output
+            output.speak(message,{ pcm ->
+                if (active && gen == epoch) playVoice(Wire.media(3,now(),0,pcm).toByteString(),gen)
+            }) { result -> main.post {
+                if (!active || gen != epoch || liveOutput !== output) return@post
+                liveOutput = null
+                if (result.isFailure && ttsReady) tts?.speak(message.take(1000),TextToSpeech.QUEUE_FLUSH,null,"result-$epoch")
+                if (!voiceEnabled) main.postDelayed({ if (gen == epoch) stopSession(false) },if (result.isSuccess) 5000 else 10000)
+            } }
+        } else {
+            if (ttsReady) tts?.speak(message.take(1000),TextToSpeech.QUEUE_FLUSH,null,"result-$epoch")
+            if (!voiceEnabled) main.postDelayed({ if (gen == epoch) stopSession(false) },if (ttsReady) 10000 else 3000)
         }
     }
-    private fun ack(id: String, ok: Boolean, error: String? = null, openedApp: String? = null) {
+    private fun ack(id: String, ok: Boolean, error: String? = null, openedApp: String? = null, output: String? = null) {
         fastUntil = SystemClock.elapsedRealtime()+2000
         if (direct != null && id == directId) {
             directId = null; directBusy = false; directAfter = seq
-            taskEvent("ack","seq" to directFrameSeq,"ok" to ok,"error" to error,"after" to seq) ?: return
+            taskEvent("ack","seq" to directFrameSeq,"ok" to ok,"error" to error,"after" to seq,"output" to output) ?: return
             // Let UI transition settle; next model request observes a newer frame.
             directBusy = true
             val gen = epoch
@@ -764,7 +805,7 @@ class FreefallService : AccessibilityService() {
     }
     private fun beginVoice() {
         if (!active || !voiceEnabled || !MicService.ready || !sentTask || recording ||
-            audioWorker?.isAlive == true || pending || directBusy || directTask.isNotBlank() && direct != null || (liveRequested && !liveReady) || foreground() == null) return
+            audioWorker?.isAlive == true || pending || directBusy || directTask.isNotBlank() && direct != null || (liveRequested && !liveReady) || foreground()?.let { !secure(it) } != true) return
         val gen = epoch
         val minBuffer = AudioRecord.getMinBufferSize(24000, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT)
         if (minBuffer <= 0) { update("24kHz microphone unavailable"); return }
@@ -772,7 +813,15 @@ class FreefallService : AccessibilityService() {
             AudioFormat.ENCODING_PCM_16BIT,maxOf(minBuffer,4800)) } catch (_: Exception) { update("Microphone unavailable"); return }
         if (rec.state != AudioRecord.STATE_INITIALIZED) { rec.release(); update("Microphone unavailable"); return }
         try { rec.startRecording() } catch (_: Exception) { rec.release(); update("Microphone unavailable"); return }
-        tts?.stop(); recorder = rec; recording = true; update("Listening")
+        tts?.stop(); liveOutput?.close(); liveOutput = null
+        playbackEpoch.incrementAndGet()
+        runCatching { player?.pause(); player?.flush() }
+        val speech = direct?.takeIf { it.realtimeEnabled }?.liveSpeech()
+        if (speech != null) {
+            try { speech.open(); liveInput = speech }
+            catch (_: Exception) { speech.close(); rec.stop(); rec.release(); update("Realtime connection failed"); return }
+        }
+        recorder = rec; recording = true; update("Listening")
         audioWorker = Thread {
             val localBrain = direct
             val pcm = ByteArrayOutputStream()
@@ -786,6 +835,7 @@ class FreefallService : AccessibilityService() {
                     if (localBrain != null) {
                         if (pcm.size()+n > 1_440_000) break
                         pcm.write(buf,0,n-n%2)
+                        if (speech != null && !speech.append(buf.copyOf(n-n%2))) break
                         if (vad.accept(buf,n)) break
                         continue
                     }
@@ -800,11 +850,11 @@ class FreefallService : AccessibilityService() {
                     if (gen == epoch && active) {
                         recording = false; recorder = null
                         if (localBrain != null) {
-                            if (foreground()?.let { !secure(it) } != true || pcm.size() < 4800 || !vad.heardSpeech) { update("No speech captured"); return@post }
+                            if (foreground()?.let { !secure(it) } != true || pcm.size() < 4800 || !vad.heardSpeech) { speech?.close(); liveInput = null; update("No speech captured"); return@post }
                             directBusy = true; update("Transcribing")
-                            localBrain.transcribe(pcm.toByteArray()) { result -> main.post transcript@{
+                            val onTranscript: (Result<String>) -> Unit = { result -> main.post transcript@{
                                 if (!active || gen != epoch) return@transcript
-                                directBusy = false
+                                liveInput = null; directBusy = false
                                 val text = result.getOrElse { update(it.message ?: "Transcription failed"); return@transcript }
                                 if (text.isBlank()) { update("No speech recognized"); return@transcript }
                                 fun acceptSpeech() {
@@ -825,6 +875,7 @@ class FreefallService : AccessibilityService() {
                                     } }
                                 }
                             } }
+                            if (speech != null) speech.finish(onTranscript) else localBrain.transcribe(pcm.toByteArray(),onTranscript)
                             return@post
                         }
                         if (!liveRequested) send("input.audio.end", json())
@@ -849,10 +900,11 @@ class FreefallService : AccessibilityService() {
         b.double; b.int
         val data = ByteArray(b.remaining()); b.get(data)
         if (data.size % 2 != 0) return
+        val voiceGen = playbackEpoch.get()
         if (queuedAudio.addAndGet(data.size) > 240000) { queuedAudio.addAndGet(-data.size); return }
         try { playback.execute {
             try {
-                if (!active || gen != epoch) return@execute
+                if (!active || gen != epoch || voiceGen != playbackEpoch.get()) return@execute
                 val track = player ?: AudioTrack.Builder().setAudioAttributes(AudioAttributes.Builder()
                     .setUsage(AudioAttributes.USAGE_ASSISTANT).setContentType(AudioAttributes.CONTENT_TYPE_SPEECH).build())
                     .setAudioFormat(AudioFormat.Builder().setSampleRate(24000).setChannelMask(AudioFormat.CHANNEL_OUT_MONO)
@@ -861,6 +913,7 @@ class FreefallService : AccessibilityService() {
                         AudioFormat.ENCODING_PCM_16BIT))).setTransferMode(AudioTrack.MODE_STREAM).build().also {
                         player = it; it.play()
                     }
+                if (track.playState != AudioTrack.PLAYSTATE_PLAYING) track.play()
                 track.write(data,0,data.size)
             } catch (_: Exception) {} finally { queuedAudio.addAndGet(-data.size) }
         } } catch (_: Exception) { queuedAudio.addAndGet(-data.size) }

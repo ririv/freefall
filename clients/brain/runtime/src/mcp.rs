@@ -37,3 +37,52 @@ mod tests{
         assert!(request(&v).is_ok());v["name"]=json!("delete");assert!(request(&v).is_err());
     }
 }
+
+/// Parse a JSON reply or an SSE event stream, matching the original request.
+/// Other notifications and requests are never treated as tool responses.
+pub fn decode_http(v:&Value)->BrainResult<Value>{
+    let raw=string(v,"raw")?;
+    if raw.len()>crate::stream::MAX_RESPONSE{return Err("MCP reply too large".into());}
+    let id=v["id"].as_u64().ok_or("invalid request ID")?;
+    if raw.trim_start().starts_with('{'){
+        let reply:Value=serde_json::from_str(raw).map_err(|_|"invalid MCP JSON")?;
+        return response(&json!({"id":id,"reply":reply}));
+    }
+    for event in crate::stream::events(raw)?{
+        let reply:Value=serde_json::from_str(&event).map_err(|_|"invalid MCP SSE event")?;
+        if reply["id"].as_u64()==Some(id){return response(&json!({"id":id,"reply":reply}));}
+    }
+    Err("MCP matching response not found".into())
+}
+/// Allow only the explicitly selected tool definitions into model context.
+pub fn catalog(v:&Value)->BrainResult<Value>{
+    let allowed=array(v,"allowed_tools")?;
+    let mut seen=std::collections::BTreeSet::new();
+    let mut tools=Vec::new();
+    for tool in array(v,"tools")?.iter().take(500){
+        let Some(name)=tool["name"].as_str() else{continue};
+        if name.len()>128||!allowed.iter().any(|a|a.as_str()==Some(name))||!seen.insert(name){continue;}
+        let Some(schema)=tool.get("inputSchema").filter(|s|s.is_object()&&s.to_string().len()<=16384) else{continue};
+        tools.push(json!({"name":name,"description":tool["description"].as_str().unwrap_or("").chars().take(600).collect::<String>(),"inputSchema":schema}));
+    }
+    Ok(json!(tools))
+}
+pub fn validate_call(v:&Value,tools:&[Value])->BrainResult<Value>{
+    let name=string(v,"name")?;
+    if !tools.iter().any(|t|t["name"].as_str()==Some(name)){return Err("MCP tool is not in approved catalog".into());}
+    let args=v.get("arguments").filter(|a|a.is_object()&&a.to_string().len()<=16384).ok_or("invalid MCP arguments")?;
+    Ok(json!({"name":name,"arguments":args}))
+}
+
+#[cfg(test)]
+mod transport_tests{
+    use super::*;
+    #[test]fn sse_and_catalog(){
+        let raw="data: {\"jsonrpc\":\"2.0\",\"method\":\"notifications/tools/list_changed\"}\n\ndata: {\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"tools\":[]}}\n\n";
+        assert_eq!(decode_http(&json!({"id":2,"raw":raw})).unwrap()["tools"],json!([]));
+        assert!(decode_http(&json!({"id":3,"raw":raw})).is_err());
+        let tools=catalog(&json!({"allowed_tools":["read"],"tools":[{"name":"read","inputSchema":{"type":"object"}},{"name":"delete","inputSchema":{}}]})).unwrap();
+        assert_eq!(tools.as_array().unwrap().len(),1);
+        assert!(validate_call(&json!({"name":"delete","arguments":{}}),tools.as_array().unwrap()).is_err());
+    }
+}

@@ -179,3 +179,14 @@ TTS. No Python service is needed for direct API mode. Remote Python mode stays
 available as an optional compatibility mode. This migration is uncompiled in
 the current workspace and does not yet replace upstream Live, all providers or
 MCP transport. See `clients/brain/runtime/README.md` for current boundaries.
+
+## Direct streamed models, Realtime audio and MCP
+
+On the rust-brain branch the Start screen exposes optional planner SSE,
+OpenAI-style Realtime model (push-to-talk + spoken Planner result), and an
+authenticated MCP Streamable HTTP server with an exact tool allowlist.
+Android uses Rust codecs for Realtime and MCP and its native network stack
+to transport events. MCP tool calls feed the result into task history, with
+approval for external tool calls; dry-run does not call tools. Keys are not
+stored. All new code remains pending native build and device validation.
+See the runtime README for standalone Rust server and remaining parity gaps.

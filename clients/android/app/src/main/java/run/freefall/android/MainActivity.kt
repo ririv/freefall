@@ -52,7 +52,15 @@ class MainActivity : Activity() {
         val deciderKey = field("Decider API key (blank = reuse only same endpoint)",true).apply { setSingleLine() }
         val deciderModel = field("Decider model ID").apply { setSingleLine(); setText(getPreferences(0).getString("deciderModel","gpt-6-luna")) }
         val stt = field("Transcription model ID").apply { setSingleLine(); setText(getPreferences(0).getString("stt","whisper-1")) }
-        val speak = CheckBox(this).apply { text = "Speak replies using Android TTS"; isChecked = true }
+        val stream = CheckBox(this).apply { text = "Stream planner responses"; isChecked = getPreferences(0).getBoolean("stream",true) }
+        panel.addView(stream)
+        val realtime = field("Realtime model ID (optional, e.g. gpt-realtime)").apply {
+            setSingleLine(); setText(getPreferences(0).getString("realtime",""))
+        }
+        val mcpUrl = field("MCP Streamable HTTP URL (optional)").apply { setSingleLine(); setText(getPreferences(0).getString("mcpUrl","")) }
+        val mcpKey = field("MCP API key (optional, separate)",true).apply { setSingleLine() }
+        val mcpTools = field("Allowed MCP tool names, comma separated").apply { setText(getPreferences(0).getString("mcpTools","")) }
+        val speak = CheckBox(this).apply { text = "Speak replies (Realtime if configured, otherwise Android TTS)"; isChecked = true }
         panel.addView(speak)
         val endpoint = field("wss://brain.example.com/v1/session").apply { setSingleLine(); setText(getPreferences(0).getString("endpoint", "")) }
         val token = field("Brain session token (required for remote)", true).apply { setSingleLine() }
@@ -70,7 +78,7 @@ class MainActivity : Activity() {
         panel.addView(live)
         fun updateMode() {
             val enabled = direct.isChecked
-            listOf(apiBase,apiKey,model,stt,speak,deciderMode).forEach { it.visibility = if (enabled) android.view.View.VISIBLE else android.view.View.GONE }
+            listOf(apiBase,apiKey,model,stt,speak,deciderMode,stream,realtime,mcpUrl,mcpKey,mcpTools).forEach { it.visibility = if (enabled) android.view.View.VISIBLE else android.view.View.GONE }
             listOf(endpoint,token,live).forEach { it.visibility = if (enabled) android.view.View.GONE else android.view.View.VISIBLE }
             listOf(deciderBase,deciderKey,deciderModel).forEach {
                 it.visibility = if (enabled && deciderMode.selectedItemPosition > 0) android.view.View.VISIBLE else android.view.View.GONE
@@ -102,8 +110,11 @@ class MainActivity : Activity() {
             val dc = if (direct.isChecked && deciderMode.selectedItemPosition > 0)
                 DeciderConfig(if (deciderMode.selectedItemPosition == 1) "decisions" else "structured",
                     db,dk,deciderModel.text.toString().trim()) else null
+            val mc = if (direct.isChecked && mcpUrl.text.toString().isNotBlank())
+                McpConfig(mcpUrl.text.toString().trim(),mcpKey.text.toString().trim(),
+                    mcpTools.text.toString().split(Regex("[,;\\s]+")).filter { it.isNotBlank() }.toSet()) else null
             val config = if (direct.isChecked) DirectConfig(mainBase,
-                mainKey,model.text.toString().trim(),stt.text.toString().trim(),speak.isChecked,dc) else null
+                mainKey,model.text.toString().trim(),stt.text.toString().trim(),speak.isChecked,dc,mc,stream.isChecked,realtime.text.toString().trim()) else null
             val error = if (config != null) config.validation() ?: if (voice.isChecked && config.sttModel.isBlank()) "Enter a transcription model" else null
                 else Endpoint.validate(url, secret)
             if (error != null) { Toast.makeText(this,error,Toast.LENGTH_LONG).show(); return@button }
@@ -124,17 +135,21 @@ class MainActivity : Activity() {
                 .setMessage("Screen and selected app elements will be sent to $host (and its configured model provider in remote Brain mode). Apps: ${pkgs.joinToString()}. " +
                     (if (dc != null) "The decision model at ${java.net.URI(dc.base).host} also receives screen/context and spoken transcripts. " else "") +
                     (if (voice.isChecked) "Audio is sent while holding Talk. " else "") +
+                    (if (config?.realtimeModel?.isNotBlank() == true) "Realtime uses the model endpoint for streamed voice. " else "") +
+                    (if (mc != null) "MCP tools at ${java.net.URI(mc.url).host}: ${mc.allowed.joinToString()}. Tool arguments and results can reach the planner. External calls require approval. " else "") +
                     (if (drive.isChecked) "Ordinary actions run automatically; the Brain can ask for risky actions. " else "Dry run: no device input. ") +
                     "Full-display capture may include notifications and system overlays. Stop is always visible. Avoid sensitive screens.")
                 .setNegativeButton("Cancel", null)
                 .setPositiveButton("Start") { _, _ ->
                     getPreferences(0).edit().putString("endpoint",url).putString("apps",pkgs.joinToString(", ")).apply()
                     // Token is never persisted. Keep it only in the WebSocket request.
-                    token.text.clear(); apiKey.text.clear(); deciderKey.text.clear()
+                    token.text.clear(); apiKey.text.clear(); deciderKey.text.clear(); mcpKey.text.clear()
                     if (config != null) getPreferences(0).edit().putString("apiBase",config.base)
                         .putString("model",config.model).putString("stt",config.sttModel)
                         .putInt("deciderMode",deciderMode.selectedItemPosition).putString("deciderBase",deciderBase.text.toString().trim())
-                        .putString("deciderModel",deciderModel.text.toString().trim()).apply()
+                        .putString("deciderModel",deciderModel.text.toString().trim())
+                        .putBoolean("stream",stream.isChecked).putString("realtime",config.realtimeModel)
+                        .putString("mcpUrl",mcpUrl.text.toString().trim()).putString("mcpTools",mcpTools.text.toString()).apply()
                     val useProjection = projection.isChecked
                     val useVoice = voice.isChecked
                     val useLive = live.isChecked

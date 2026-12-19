@@ -15,7 +15,7 @@ pub fn policy(kind:&str,v:Option<f64>)->BrainResult<bool>{
         "replan"=>valid&&n>=0.6,"ask_risk"=>!valid||n>=0.5,_=>return Err("unknown policy".into())})
 }
 #[derive(Clone,Debug,Serialize,Deserialize)]
-pub struct Step{pub line:String,pub risky:bool}
+pub struct Step{pub line:String,pub risky:bool,#[serde(default,skip_serializing_if="Option::is_none")]pub tool:Option<Value>}
 #[derive(Clone,Debug,Serialize,Deserialize)]
 struct Round{
     seq:u64, step:Option<Step>, done_ready:bool, done:Option<f64>,
@@ -64,8 +64,13 @@ impl Session{
                 let r=self.current(seq)?;
                 if r.step.is_some(){return Err("duplicate planner reply".into());}
                 let step:Step=serde_json::from_value(v["step"].clone()).map_err(|_|"invalid step")?;
-                let line=lines::parse(&step.line).map_err(|_|"invalid command")?;
-                let mutating=matches!(line,Line::Click{..}|Line::Double{..}|Line::Drag{..}|Line::Press{..}|Line::PressElement{..}|Line::Type{..}|Line::TypeElement{..}|Line::Open{..});
+                let mutating=if let Some(tool)=&step.tool {
+                    if tool["name"].as_str().is_none()||!tool["arguments"].is_object(){return Err("invalid tool step".into());}
+                    true
+                }else{
+                    let line=lines::parse(&step.line).map_err(|_|"invalid command")?;
+                    matches!(line,Line::Click{..}|Line::Double{..}|Line::Drag{..}|Line::Press{..}|Line::PressElement{..}|Line::Type{..}|Line::TypeElement{..}|Line::Open{..})
+                };
                 r.risk_required=remote&&drive&&mutating;
                 r.risk_ready=!r.risk_required;r.step=Some(step);
                 json!({"effect":if r.risk_required{"check_risk"}else{"poll"}})
@@ -93,8 +98,8 @@ impl Session{
                 }
                 let Some(step)=r.step.clone() else{return Ok(json!({"effect":"wait"}));};
                 if !r.risk_ready{return Ok(json!({"effect":"wait"}));}
-                let line=lines::parse(&step.line).map_err(|_|"invalid command")?;
-                if matches!(line,Line::NoInput{ref verb} if verb=="done"){
+                let finished=step.tool.is_none()&&matches!(lines::parse(&step.line).map_err(|_|"invalid command")?,Line::NoInput{ref verb} if verb=="done");
+                if finished{
                     if remote&&drive&&r.done.is_some()&&!policy("verified_done",r.done)?{
                         return Ok(json!({"effect":"retry","reason":"Decision model could not verify completion; inspect and try again"}));
                     }
@@ -104,7 +109,7 @@ impl Session{
                 let ask=r.risk_required&&policy("ask_risk",r.risk)?;
                 self.pending=Some(Pending{seq,line:step.line.clone()});
                 self.round=None;
-                json!({"effect":"execute","step":step,"confirm":drive&&(step.risky||ask)})
+                json!({"effect":"execute","step":step,"confirm":drive&&(step.tool.is_some()||step.risky||ask)})
             },
             "restart"=>{
                 if self.pending.is_some(){return Err("cannot restart with pending device command".into());}
@@ -114,7 +119,7 @@ impl Session{
                 let p=self.pending.as_ref().filter(|p|p.seq==seq).ok_or("obsolete device result")?;
                 let ok=v["ok"].as_bool().ok_or("missing device result")?;
                 let line=p.line.clone();
-                let result=if ok {"OK"} else {v["error"].as_str().unwrap_or("failed")};
+                let result=if ok {v["output"].as_str().unwrap_or("OK")} else {v["error"].as_str().unwrap_or("failed")};
                 self.history(format!("{line} -> {result}"));
                 if ok&&drive{self.executed+=1;}
                 self.after=self.after.max(v["after"].as_u64().unwrap_or(seq)).max(seq);
