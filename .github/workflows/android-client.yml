@@ -2,9 +2,9 @@ name: Android client
 on:
   push:
     branches: [android-client]
-    paths: ["clients/android/**", "src/freefall/**", "protocol/**", "tests/test_android_remote.py", ".github/workflows/android-client.yml"]
+    paths: ["clients/android/**", "clients/core/**", "clients/protocol/**", "clients/Cargo.*", "src/freefall/**", "protocol/**", "tests/test_android_remote.py", ".github/workflows/android-client.yml"]
   pull_request:
-    paths: ["clients/android/**", "src/freefall/**", "protocol/**", "tests/test_android_remote.py", ".github/workflows/android-client.yml"]
+    paths: ["clients/android/**", "clients/core/**", "clients/protocol/**", "clients/Cargo.*", "src/freefall/**", "protocol/**", "tests/test_android_remote.py", ".github/workflows/android-client.yml"]
   workflow_dispatch:
 permissions:
   contents: read
@@ -24,6 +24,17 @@ jobs:
         run: |
           test -f "$ANDROID_HOME/platforms/android-35/android.jar"
           test -d "$ANDROID_HOME/build-tools/35.0.0"
+      - name: Prepare Rust and Android NDK
+        run: |
+          rustup update stable
+          rustup default stable
+          rustup target add aarch64-linux-android x86_64-linux-android
+          if [ ! -d "$ANDROID_HOME/ndk/27.2.12479018" ]; then
+            sdkmanager --install "ndk;27.2.12479018"
+          fi
+          echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/27.2.12479018" >> "$GITHUB_ENV"
+      - name: Test shared Rust core and JNI adapter
+        run: cargo test --locked --manifest-path ../Cargo.toml -p freefall-client-core -p freefall-android-core
       - uses: gradle/actions/setup-gradle@v4
         with:
           gradle-version: '8.9'

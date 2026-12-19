@@ -1,13 +1,9 @@
 package run.freefall.android
 
-import java.nio.ByteBuffer
-import java.nio.ByteOrder
-
 object Wire {
     fun media(kind: Int, seconds: Double, sequence: Int, payload: ByteArray): ByteArray {
         require(kind in 1..3 && seconds.isFinite() && seconds >= 0 && sequence >= 0)
-        return ByteBuffer.allocate(13 + payload.size).order(ByteOrder.BIG_ENDIAN)
-            .put(kind.toByte()).putDouble(seconds).putInt(sequence).put(payload).array()
+        return requireNotNull(NativeCore.media(kind, seconds, sequence, payload)) { "Invalid media frame" }
     }
 }
 
@@ -33,6 +29,8 @@ object Lines {
         return b.toString()
     }
     fun parse(line: String): Action? {
+        // The common grammar is necessary, but Android keeps its stricter capability subset.
+        if (!NativeCore.accepts(line.toByteArray(Charsets.UTF_8))) return null
         val s = line.trim()
         val verb = s.substringBefore(' ')
         val tail = s.substringAfter(' ', "").trim()
@@ -59,3 +57,4 @@ object Lines {
         return Action(verb, nums)
     }
 }
+

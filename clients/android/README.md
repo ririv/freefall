@@ -43,8 +43,11 @@ development, `adb reverse tcp:8765 tcp:8765` and
 
 ## Build
 
-Open this directory in Android Studio (JDK 17, Android SDK 35); or use Gradle
-8.9 and run:
+Build on Linux or macOS with JDK 17, Android SDK 35, Gradle 8.9, current stable Rust and NDK 27.2.12479018 (or set ANDROID_NDK_HOME to an installed NDK). Install the Rust targets first:
+
+    rustup target add aarch64-linux-android x86_64-linux-android
+
+Open this directory in Android Studio or run:
 
     gradle :app:testDebugUnitTest :app:assembleDebug
     adb install app/build/outputs/apk/debug/app-debug.apk
@@ -158,8 +161,10 @@ checks. Spoken requests can use an addressed-to-agent predicate after
 transcription. No per-frame model call: a stale-plan check is capped to one
 per planning round.
 
-This is a Kotlin Android implementation, not a Rust or Kotlin
-Multiplatform port. The transport-neutral DecisionQuestion/DecisionPolicy
+The direct Brain orchestration remains Kotlin. Starting in v0.5, media encoding
+and the shared command grammar are backed by the upstream Rust client core
+through JNI; Android applies its narrower command policy in addition. This is
+not a complete Rust Brain port or Kotlin Multiplatform port. The transport-neutral DecisionQuestion/DecisionPolicy
 contract is deliberately separate from Android services. The Python
 Brain, protocol, and desktop clients remain unchanged. Direct Realtime
 audio/video and Android-native MCP are not part of this update.

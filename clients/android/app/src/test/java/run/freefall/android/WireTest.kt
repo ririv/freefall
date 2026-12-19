@@ -13,6 +13,14 @@ class WireTest {
         assertEquals(7, out.int)
         assertEquals(8, out.get().toInt())
     }
+    @Test fun nativeBoundary() {
+        assertTrue(NativeCore.accepts("type #2 \"你好\"".toByteArray()))
+        assertFalse(NativeCore.accepts("click 1 2 right".toByteArray()))
+        assertFalse(NativeCore.accepts(byteArrayOf(0xff.toByte())))
+        assertArrayEquals(byteArrayOf(2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0),
+            Wire.media(2, 0.0, 0, byteArrayOf()))
+        assertNull(NativeCore.media(4, 0.0, 0, byteArrayOf()))
+    }
     @Test fun remoteEndpoints() {
         val token = "a".repeat(32)
         assertNull(Endpoint.validate("wss://example.org/v1/session", token))
@@ -43,3 +51,4 @@ class WireTest {
         assertNull(Lines.parse("scroll 1 2 999999999999 0"))
     }
 }
+
